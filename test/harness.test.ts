@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
@@ -50,6 +50,8 @@ test("--version prints the version", () => {
 
 test("a kept workspace is reused until the code changes, and the next call sees the change", async () => {
   const io = { workspace: (root: string) => workspaces.get(root) };
+  // A change in the same millisecond as the read counts as news, so let the fixture copy age past it.
+  await Bun.sleep(5);
   myc(io, "add", "src/components/Card.tsx");
   const first = workspaces.get(dir);
   expect(workspaces.get(dir)).toBe(first);
@@ -66,4 +68,21 @@ test("a kept workspace is reused until the code changes, and the next call sees 
   expect(await until(() => workspaces.get(dir) !== first)).toBe(true);
   const r = JSON.parse(myc(io, "check", "--json").out);
   expect(r.components[0]).toMatchObject({ slug: "card", status: "changed" });
+});
+
+test("a file moved in with an old modification time still drops the kept analysis", async () => {
+  await Bun.sleep(5);
+  const first = workspaces.get(dir);
+  // Written outside the project a day ago, then moved in: mv keeps the mtime, so only the ctime says it's new.
+  const outside = mkdtempSync(join(tmpdir(), "myc-outside-"));
+  const file = join(outside, "Banner.tsx");
+  writeFileSync(file, "export function Banner() {\n  return <div>hi</div>;\n}\n");
+  const day = Date.now() / 1000 - 86_400;
+  utimesSync(file, day, day);
+  await Bun.sleep(150);
+  expect(workspaces.get(dir)).toBe(first);
+  renameSync(file, join(dir, "src/components/Banner.tsx"));
+  expect(await until(() => workspaces.get(dir) !== first)).toBe(true);
+  expect(json("scan").map((c: { symbol: string }) => c.symbol)).toContain("Banner");
+  rmSync(outside, { recursive: true, force: true });
 });

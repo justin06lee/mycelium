@@ -7,6 +7,8 @@ import { Library } from "./engine.ts";
 import { openWorkspace } from "./open.ts";
 import { Store } from "./store.ts";
 import { Styles } from "./styles.ts";
+import TOKENS from "./play-tokens.css" with { type: "text" };
+import { changedSince } from "./workspaces.ts";
 import type { Candidate, Config, Entry } from "./types.ts";
 
 /** Where the generated entry modules go: inside the project, so its node_modules and tsconfig paths resolve. */
@@ -314,9 +316,43 @@ const PAGE_CSS = `body{margin:0;padding:24px;font-family:system-ui,sans-serif}
 .myc-label{font:12px ui-monospace,monospace;color:#888;margin-bottom:8px}
 .myc-error{font:12px/1.5 ui-monospace,monospace;color:#c0392b;white-space:pre-wrap;margin:0}`;
 
-/** Reports the page's height to an embedding page, so iframes can fit their content. */
-const RESIZE = (slug: string) => `new ResizeObserver(() => parent.postMessage({ myc: { slug: ${JSON.stringify(slug)}, height: document.documentElement.scrollHeight } }, "*")).observe(document.body);
+/**
+ * Reports the page's height to an embedding page, so iframes can fit their content, and whether the component drew
+ * anything: an example whose content has no size and no text is empty. A build error or a crash isn't.
+ */
+const RESIZE = (slug: string) => `const drawn = () => [...document.querySelectorAll("#root .myc-example")].some((s) =>
+  [...s.childNodes].some((n) => n.nodeType === 3 ? n.textContent.trim() !== "" : !n.classList?.contains("myc-label") && (n.getBoundingClientRect().width > 0 || n.getBoundingClientRect().height > 0)));
+const report = () => parent.postMessage({ myc: { slug: ${JSON.stringify(slug)}, height: document.documentElement.scrollHeight, empty: !drawn() && !document.querySelector(".myc-error") } }, "*");
+new ResizeObserver(report).observe(document.body);
+new MutationObserver(report).observe(document.body, { childList: true, subtree: true });
 new EventSource("/events").onmessage = () => location.reload();`;
+
+/**
+ * A card's frame on the index: a quiet pulse while its component builds, then the frame fades in at its height.
+ * One that draws nothing says so once it has stayed empty a moment (React may not have drawn on the first report).
+ */
+const STAGE_CSS = `.stage{position:relative;height:160px;background:var(--color-surface);transition:height var(--duration-base) var(--easing)}
+.stage:not(.ready){animation:myc-wait calc(var(--duration-slow) * 4) var(--easing) infinite alternate}
+@keyframes myc-wait{to{background:var(--color-bg)}}
+.stage iframe{display:block;width:100%;height:100%;border:0;opacity:0;transition:opacity var(--duration-base) var(--easing)}
+.stage.ready iframe{opacity:1}
+.none{position:absolute;inset:0;display:grid;place-items:center;font-size:var(--type-sm);color:var(--color-muted);opacity:0;pointer-events:none;transition:opacity var(--duration-base) var(--easing)}
+.stage.empty{height:var(--space-5)}.stage.empty .none{opacity:1}.stage.empty iframe{opacity:0}
+@media (prefers-reduced-motion:reduce){.stage,.stage iframe,.none{transition:none}.stage:not(.ready){animation:none}}`;
+
+const STAGE_JS = `const waits = new Map();
+addEventListener("message", (e) => {
+  const m = e.data?.myc;
+  if (!m) return;
+  for (const stage of document.querySelectorAll(".stage[data-slug='" + m.slug + "']")) {
+    clearTimeout(waits.get(stage));
+    if (!m.empty) {
+      stage.classList.remove("empty");
+      stage.classList.add("ready");
+      stage.style.height = Math.min(m.height, 640) + "px";
+    } else waits.set(stage, setTimeout(() => (stage.classList.add("ready", "empty"), stage.style.height = ""), 400));
+  }
+});`;
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&${{ "&": "amp", "<": "lt", ">": "gt", '"': "quot" }[c]};`);
 
@@ -334,7 +370,15 @@ export interface Playground {
 export function play(root: string, opts: { port?: number; hostname?: string } = {}): Playground {
   const store = new Store(root);
   let library: Library | undefined;
-  const lib = () => (library ??= new Library(openWorkspace(root), store));
+  // When the code was last read: an event for a file written before then is already in what was served.
+  let read = Date.now();
+  const lib = () => {
+    if (!library) {
+      read = Date.now();
+      library = new Library(openWorkspace(root), store);
+    }
+    return library;
+  };
   const builds = new Map<string, Build>();
   const styles = new Styles(root);
   const paths = referencedAliases(root);
@@ -347,7 +391,7 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const watcher = watch(root, { recursive: true }, (_event, file) => {
-    if (file && IGNORED.test(file)) return;
+    if ((file && IGNORED.test(file)) || !changedSince(root, file, read)) return;
     library = undefined;
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -413,19 +457,20 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
       .all()
       .map(
         (e) => `<article><header><a href="/c/${e.slug}">${esc(e.name)}</a><code>${e.slug}</code></header>
-${e.note ? `<p>${esc(e.note)}</p>` : ""}<iframe src="/c/${e.slug}" data-slug="${e.slug}" loading="lazy"></iframe></article>`,
+${e.note ? `<p>${esc(e.note)}</p>` : ""}<div class="stage" data-slug="${e.slug}"><iframe src="/c/${e.slug}" loading="lazy"></iframe><span class="none">Renders nothing</span></div></article>`,
       )
       .join("\n");
     return html(`<!doctype html><html><head><meta charset="utf-8"><title>mycelium</title><style>
+${TOKENS}
 body{margin:0;padding:32px;font-family:system-ui,sans-serif;background:#f6f6f4;color:#222}
 h1{font-size:18px;margin:0 0 24px}main{display:grid;gap:20px;align-items:start;grid-template-columns:repeat(auto-fill,minmax(360px,1fr))}
 article{background:#fff;border:1px solid #e3e3df;border-radius:10px;overflow:hidden}
 header{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 16px;border-bottom:1px solid #eee}
 header a{font-weight:600;color:inherit;text-decoration:none}code{font-size:12px;color:#888}
-p{margin:0;padding:8px 16px 0;font-size:13px;color:#555}iframe{display:block;width:100%;height:160px;border:0}
+p{margin:0;padding:8px 16px 0;font-size:13px;color:#555}
+${STAGE_CSS}
 </style></head><body><h1>mycelium · ${store.all().length} components</h1><main>${cards || "<p>the library is empty; myc add registers components</p>"}</main>
-<script>addEventListener("message", (e) => { const m = e.data?.myc; if (!m) return;
-for (const f of document.querySelectorAll("iframe[data-slug='" + m.slug + "']")) f.style.height = Math.min(m.height, 640) + "px"; });</script></body></html>`);
+<script>${STAGE_JS}</script></body></html>`);
   }
 
   const serve = (port: number) =>

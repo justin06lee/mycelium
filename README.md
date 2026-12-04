@@ -113,7 +113,7 @@ A typical loop for a harness:
 1. On opening a project: `add --all` the first time (or `scan`, and let an agent register the ones worth naming), then `list` into the agent's context. It's about 15 tokens per component.
 2. When the agent needs one: `search` by the user's words, then `show` to get its code from every file it spans, with line ranges.
 3. After the agent edits code: `check` says which components changed, moved or are gone; `check --update` records the new state.
-4. To show components to a person: `play`, then embed `<url>c/<slug>?example=<name>` in an iframe. The page posts `{ myc: { slug, height } }` to its parent so the frame can fit its content.
+4. To show components to a person: `play`, then embed `<url>c/<slug>?example=<name>` in an iframe. The page posts `{ myc: { slug, height, empty } }` to its parent so the frame can fit its content.
 
 The registry is plain files in `.mycelium/components/`, one JSON file per component, so a harness can also read it directly or commit it with the project.
 
@@ -142,7 +142,7 @@ myc play
 #   http://localhost:4777/c/card
 ```
 
-- `/` shows every component side by side; `/c/<slug>` renders one with all its examples; `/c/<slug>?example=<name>` renders just one, for embedding; `/api/components` lists them as JSON. Rendered pages post `{ myc: { slug, height } }` to their parent so an embedding iframe can fit its content.
+- `/` shows every component side by side. A card pulses while its component builds, then its render fades in at its own height; one that draws nothing says so. `/c/<slug>` renders one with all its examples; `/c/<slug>?example=<name>` renders just one, for embedding; `/api/components` lists them as JSON. Rendered pages post `{ myc: { slug, height, empty } }` to their parent so an embedding iframe can fit its content (`empty` is true when no example drew anything).
 - **Examples** are named prop sets stored with the entry. For props JSON can't express (JSX children, callbacks inside objects), export components from `.mycelium/examples/<slug>.tsx`; each named export is one more example.
 - **Callbacks** an example leaves out are filled in from the component's prop types with functions that log their calls (`settings-panel · onPatch {…}`), so clicking around doesn't crash.
 - **Styles** go through the project's own pipeline: its PostCSS config (Tailwind v3/v4, autoprefixer), or Tailwind v4's compiler when it's wired through Vite. CSS modules work, and the global CSS the app's entry imports (`app/layout.tsx`, `pages/_app`, `src/main.tsx`, the Electron renderer's or Wails frontend's `main.tsx`) is loaded on every page.
@@ -240,5 +240,9 @@ bun run typecheck
 bun run build    # bin/myc
 make grammars    # rebuild grammars/tree-sitter-swift.wasm (needs the tree-sitter CLI)
 ```
+
+CI runs the same typecheck, tests and build on every push to `master` and every pull request (`.github/workflows/test.yml`).
+
+The playground's own page draws from design tokens kept with [gusteau](https://github.com/justin06lee/gusteau) in `.gusteau/tokens.json`. `src/play-tokens.css` is generated from them (`gusteau export --out src/play-tokens.css`) and bundled into the binary; edit the tokens, not the file.
 
 The Swift grammar is committed prebuilt because its npm package ships no wasm; `make grammars` rebuilds it from tree-sitter-swift 0.7.1 with a one-line fix to its scanner, whose zero-byte state allocation leaks between parses in wasm.
