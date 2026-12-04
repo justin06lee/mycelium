@@ -90,12 +90,14 @@ ok        toggle-switch
 | `myc search <words>` | Registered components by name, alias, note, tag or path, with typo suggestions. |
 | `myc show <slug>... [--no-code]` | A component's code from every file it spans, root first, plus what it uses and what uses it. |
 | `myc scan [--all]` | Components in the code that aren't registered yet, with suggested slugs. `--all` includes unexported ones. |
-| `myc add [<slug>] <file[#Symbol]>` | Register a component by its root declaration. With no `#Symbol`, the file's only (or default) component is used. Takes `--name`, `--note`, `--tags a,b`, `--alias <name>`, `--pin <file>` and `--example '<name>={json props}'` (repeat `--alias`, `--pin` and `--example` for more than one). |
-| `myc add --all [--tags a,b]` | Register everything `scan` lists, under its suggested slugs: a whole project's library in one call. Notes can be added later with `edit`. |
-| `myc edit <slug>` | Change an entry: `--name --note --tags --alias --unalias --root --pin --unpin --example --unexample`. |
+| `myc add [<slug>] <file[#Symbol]>` | Register a component by its root declaration. With no `#Symbol`, the file's only (or default) component is used. Takes `--name`, `--note`, `--level atom|molecule|organism|template|page`, `--tags a,b`, `--alias <name>`, `--pin <file>` and `--example '<name>={json props}'` (repeat `--alias`, `--pin` and `--example` for more than one). |
+| `myc add --all [--tags a,b]` | Register everything `scan` lists, under its suggested slugs: a whole project's library in one call. Screens go on the sheet as pages and layouts as templates; notes can be added later with `edit`. |
+| `myc edit <slug>` | Change an entry: `--name --note --tags --alias --unalias --root --pin --unpin --example --unexample --level`. |
+| `myc sheet` | The design sheet as text (or `--json`): components by level, their verdicts, what changed since it was approved, the project's tokens, and what isn't on the sheet yet. |
+| `myc restore <slug> [--to <id>]` | Keep old: put a component's own files back as they were approved. Files it shares with other code are left and listed. |
 | `myc check [--update]` | Re-find every component after edits. `--update` records the new state. Exits 1 if any component is orphaned. |
 | `myc remove <slug>` | Unregister a component. The code is untouched. |
-| `myc play [--port 4777]` | Serve every component rendered live from the code, with its examples. See [Live rendering](#live-rendering). |
+| `myc play [--port 4777]` | Serve the design sheet: every component rendered live from the code, by level, with a verdict and notes on each. See [The design sheet](#the-design-sheet). |
 | `myc mcp` | Serve the commands above as MCP tools over stdio. |
 
 Every command takes `--json` for machine-readable output and `-C <dir>` to run against another directory. `myc --version` prints the version.
@@ -113,13 +115,13 @@ A typical loop for a harness:
 1. On opening a project: `add --all` the first time (or `scan`, and let an agent register the ones worth naming), then `list` into the agent's context. It's about 15 tokens per component.
 2. When the agent needs one: `search` by the user's words, then `show` to get its code from every file it spans, with line ranges.
 3. After the agent edits code: `check` says which components changed, moved or are gone; `check --update` records the new state.
-4. To show components to a person: `play`, then embed `<url>c/<slug>?example=<name>` in an iframe. The page posts `{ myc: { slug, height, empty } }` to its parent so the frame can fit its content.
+4. To show components to a person: `play` serves the design sheet at its root. A harness drawing its own reads the sheet from `sheet --json` (or the playground's `/api/sheet`), writes what the user says through `POST /api/design/review`, and keeps a version with `POST /api/design/keep`; see [The design sheet](#the-design-sheet). One component embeds as `<url>c/<slug>?example=<name>` in an iframe, which posts `{ myc: { slug, at, height, empty } }` to its parent so the frame can fit its content.
 
 The registry is plain files in `.mycelium/components/`, one JSON file per component, so a harness can also read it directly or commit it with the project.
 
 ## MCP server
 
-`myc mcp` gives agents the same commands as tools: `list`, `search`, `show`, `scan`, `add`, `edit`, `check`, `remove` and `play`, which starts the playground inside the server and returns its URLs (it stops when the client disconnects). They return the text the CLI prints (pass `json: true` for JSON), and each takes `dir` to point it at a project other than the one the server started in. Errors come back as tool errors with the CLI's message, typo suggestions included.
+`myc mcp` gives agents the same commands as tools: `list`, `search`, `show`, `scan`, `add`, `edit`, `check`, `sheet`, `restore`, `remove` and `play`, which starts the playground inside the server and returns its URLs (it stops when the client disconnects). They return the text the CLI prints (pass `json: true` for JSON), and each takes `dir` to point it at a project other than the one the server started in. Errors come back as tool errors with the CLI's message, typo suggestions included.
 
 ```sh
 claude mcp add mycelium -- myc mcp
@@ -130,6 +132,16 @@ Or in any client's config:
 ```json
 { "mcpServers": { "mycelium": { "command": "myc", "args": ["mcp"] } } }
 ```
+
+## The design sheet
+
+`myc play` serves the project's design sheet: every registered component by level (tokens, atoms, molecules, organisms, templates, pages, and unsorted for those without a level), each drawn live from its code, with "Looks right", "Change it" and "Discuss" and a line to write a note on. Pictures can be pasted or dropped into a note. Below them, the components in the code that aren't on the sheet yet. Tokens are read from the custom properties the app's global stylesheets set.
+
+Verdicts and notes go into the review file [gusteau](https://github.com/justin06lee/gusteau) keeps (`design/review.json`, or wherever `.gusteau/project.yaml` says), in its format, so `gusteau review` hands them to the agent and `gusteau review reply` answers on the sheet.
+
+Approving a component keeps a snapshot of it: every project file its render used, its stylesheets and tokens included, in `.mycelium/snapshots/` (on this machine only; the folder ignores itself). When any of them changes in what it says (comments and formatting don't count), the component shows both versions side by side, the approved one built from the snapshot and the new one from disk, both live. **Keep new** approves what it is now. **Keep old** puts the component's own files back as approved; files it shares with other code are left, since putting them back would undo other components, and the note it leaves in the thread says which. `myc restore` does the same from the shell.
+
+For a harness: `GET /api/sheet` (or `myc sheet --json`) is the sheet as data: `items` with `slug`, `name`, `note`, `level`, `render` (the path to frame), `verdict`, `thread`, `approved`, and `changed: { own, other, before }`, where `before` renders the approved version; `tokens`, grouped; and `inbox`. `POST /api/design/review { id, verdict?, text?, images? }` is what the user says (an approval keeps a snapshot), and `POST /api/design/keep { id, keep: "new" | "old" }` keeps a version.
 
 ## Live rendering
 
@@ -142,7 +154,7 @@ myc play
 #   http://localhost:4777/c/card
 ```
 
-- `/` shows every component side by side. A card pulses while its component builds, then its render fades in at its own height; one that draws nothing says so. `/c/<slug>` renders one with all its examples; `/c/<slug>?example=<name>` renders just one, for embedding; `/api/components` lists them as JSON. Rendered pages post `{ myc: { slug, height, empty } }` to their parent so an embedding iframe can fit its content (`empty` is true when no example drew anything).
+- `/` is the design sheet. A frame pulses while its component builds, then its render fades in at its own height; one that draws nothing says so. `/c/<slug>` renders one with all its examples (`?at=<snapshot>` as it was approved); `/c/<slug>?example=<name>` renders just one, for embedding; `/api/components` lists them as JSON. Rendered pages post `{ myc: { slug, at, height, empty } }` to their parent so an embedding iframe can fit its content (`empty` is true when no example drew anything).
 - **Examples** are named prop sets stored with the entry. For props JSON can't express (JSX children, callbacks inside objects), export components from `.mycelium/examples/<slug>.tsx`; each named export is one more example.
 - **Callbacks** an example leaves out are filled in from the component's prop types with functions that log their calls (`settings-panel · onPatch {…}`), so clicking around doesn't crash.
 - **Styles** go through the project's own pipeline: its PostCSS config (Tailwind v3/v4, autoprefixer), or Tailwind v4's compiler when it's wired through Vite. CSS modules work, and the global CSS the app's entry imports (`app/layout.tsx`, `pages/_app`, `src/main.tsx`, the Electron renderer's or Wails frontend's `main.tsx`) is loaded on every page.
@@ -204,7 +216,7 @@ shared   ios/Ruri/Model/Status.swift#StatusProject
 
 ## Storage
 
-Each component is one file, `.mycelium/components/<slug>.json`, holding its name, note, tags, aliases, root (`file` + `symbol`), pins, examples and last recorded fingerprint. Commit the directory: one file per component keeps merge conflicts rare and diffs readable. `.mycelium/config.json`, `.mycelium/setup.ts` and `.mycelium/examples/` hold playground settings and are worth committing too. `.mycelium/play/` is generated and ignores itself; a Wails app's generated entries go in `frontend/node_modules/.cache/myc-play/` instead, so React resolves from the frontend.
+Each component is one file, `.mycelium/components/<slug>.json`, holding its name, note, level, tags, aliases, root (`file` + `symbol`), pins, examples and last recorded fingerprint. Commit the directory: one file per component keeps merge conflicts rare and diffs readable. `.mycelium/config.json`, `.mycelium/setup.ts` and `.mycelium/examples/` hold playground settings and are worth committing too. `.mycelium/play/` is generated and `.mycelium/snapshots/` stays on this machine; both ignore themselves; a Wails app's generated entries go in `frontend/node_modules/.cache/myc-play/` instead, so React resolves from the frontend.
 
 ## As a library
 

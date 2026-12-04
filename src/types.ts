@@ -60,6 +60,8 @@ export interface Workspace {
   rootShape(root: RootRef): { shape: string; rootText: string } | undefined;
   /** The props the root takes, from its declared type, for rendering it; undefined when it can't tell. */
   props?(root: RootRef): Prop[] | undefined;
+  /** Every project file these files bring in, followed through imports (stylesheets' @imports too), themselves included. */
+  inputs?(files: string[]): string[];
 }
 
 export interface Prop {
@@ -76,10 +78,16 @@ export interface Fingerprint {
   rootText: string;
 }
 
+/** Where a component sits on the design sheet, smallest first (atomic design). */
+export const LEVELS = ["atom", "molecule", "organism", "template", "page"] as const;
+export type Level = (typeof LEVELS)[number];
+
 /** A registered component, stored as .mycelium/components/<slug>.json. */
 export interface Entry {
   slug: string;
   name: string;
+  /** Its level on the design sheet; left out, it waits under "unsorted". */
+  level?: Level;
   aliases: string[];
   note: string;
   tags: string[];

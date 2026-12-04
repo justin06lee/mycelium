@@ -1,20 +1,35 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, watch, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, watch, writeFileSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import type { BunPlugin } from "bun";
 import { ts } from "ts-morph";
 import { wailsFrontend } from "./adapters/composite.ts";
 import { Library } from "./engine.ts";
+import { loadReview, reviewPath, type Said, say } from "./review.ts";
+import { sheetOf, unrenderable } from "./sheet.ts";
+import { loaderOf, type Snapshot, Snapshots } from "./snapshots.ts";
 import { openWorkspace } from "./open.ts";
 import { Store } from "./store.ts";
 import { Styles } from "./styles.ts";
 import TOKENS from "./play-tokens.css" with { type: "text" };
+import SHEET from "./sheet.html" with { type: "text" };
 import { changedSince } from "./workspaces.ts";
 import type { Candidate, Config, Entry } from "./types.ts";
 
 /** Where the generated entry modules go: inside the project, so its node_modules and tsconfig paths resolve. */
 export const PLAY_DIR = ".mycelium/play";
 const SKIP = new Set(["node_modules", "dist", "build", "out", "release", "target", "coverage", "src-tauri", "vendor"]);
-const IGNORED = /(^|[\\/])(node_modules|\.git|\.next|dist|build|out|target)([\\/]|$)|\.mycelium[\\/]play/;
+const IGNORED = /(^|[\\/])(node_modules|\.git|\.next|dist|build|out|target|\.gusteau)([\\/]|$)|\.mycelium[\\/](play|snapshots)/;
+
+/** What the project calls itself: its package.json's name, else its folder's. */
+export function projectName(root: string): string {
+  try {
+    const name = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).name;
+    if (typeof name === "string" && name) return name;
+  } catch {
+    // No package.json, or one that doesn't parse.
+  }
+  return basename(root);
+}
 
 export function readConfig(root: string): Config {
   const path = join(root, ".mycelium", "config.json");
@@ -110,13 +125,13 @@ function aliases(list: Alias[]): BunPlugin {
 }
 
 /** Runs the project's own stylesheets through its pipeline; CSS modules keep their scoped names. */
-function stylesheets(styles: Styles): BunPlugin {
+function stylesheets(styles: Styles, overlay?: Overlay): BunPlugin {
   return {
     name: "myc-styles",
     setup(build) {
       build.onLoad({ filter: /\.css$/ }, async (args) => {
         if (/[\\/]node_modules[\\/]/.test(args.path)) return undefined;
-        const css = await styles.process(await Bun.file(args.path).text(), args.path);
+        const css = await styles.process(overlay?.text(args.path) ?? (await Bun.file(args.path).text()), args.path);
         return css === undefined ? undefined : { contents: css, loader: "css" };
       });
     },
@@ -260,14 +275,61 @@ function exportNames(code: string): string[] {
 
 const USE_SERVER = /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use server["']/;
 
-const stubs: BunPlugin = {
+/**
+ * An approved version of the code laid over the project: its files as the snapshot holds them, by absolute path.
+ * Everything else (node_modules, files the snapshot doesn't hold) comes from disk as usual.
+ */
+export interface Overlay {
+  text(abs: string): string | undefined;
+  /** A relative import the old code makes to a file that's gone now, found among the snapshot's files. */
+  resolve(spec: string, importer: string): string | undefined;
+}
+
+export function overlayOf(root: string, snapshots: Snapshots, snap: Snapshot): Overlay {
+  // Bun hands plugins real paths (/private/var/… for /var/…), so the files are known by both.
+  const real = realpathSync(root);
+  const files = new Map(Object.keys(snap.files).flatMap((f) => [[resolve(root, f), f], [resolve(real, f), f]] as [string, string][]));
+  const EXTS = ["", ".tsx", ".ts", ".jsx", ".js", ".css", "/index.tsx", "/index.ts", "/index.jsx", "/index.js"];
+  return {
+    text: (abs) => {
+      const f = files.get(abs);
+      return f === undefined ? undefined : snapshots.bytes(snap, f)?.toString("utf8");
+    },
+    resolve: (spec, importer) => {
+      const base = resolve(dirname(importer), spec);
+      if (EXTS.some((e) => existsSync(base + e))) return undefined;
+      return EXTS.map((e) => base + e).find((p) => files.has(p));
+    },
+  };
+}
+
+/** Lays an overlay's files over the project: the ones no other plugin loads (JSON, SVG, text), and gone files it imports. */
+function overlaid(overlay: Overlay): BunPlugin {
+  return {
+    name: "myc-overlay",
+    setup(build) {
+      build.onResolve({ filter: /^\.\.?\// }, (args) => {
+        const path = args.importer ? overlay.resolve(args.path, args.importer) : undefined;
+        return path ? { path } : undefined;
+      });
+      build.onLoad({ filter: /\.(json|svg|txt|md|html)$/ }, (args) => {
+        const text = overlay.text(args.path);
+        return text === undefined ? undefined : { contents: text, loader: loaderOf(args.path) === "json" ? "json" : "text" };
+      });
+    },
+  };
+}
+
+function stubs(overlay?: Overlay): BunPlugin {
+  return {
   name: "myc-stubs",
   setup(build) {
     // Server actions run on the server: the browser gets functions that only say so, and none of their imports.
     build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
       if (/[\\/]node_modules[\\/]/.test(args.path)) return undefined;
-      const code = await Bun.file(args.path).text();
-      if (!USE_SERVER.test(code)) return undefined;
+      const old = overlay?.text(args.path);
+      const code = old ?? (await Bun.file(args.path).text());
+      if (!USE_SERVER.test(code)) return old === undefined ? undefined : { contents: old, loader: loaderOf(args.path) as "tsx" };
       const action = (name: string) =>
         `async () => { console.warn(${JSON.stringify(`${name} is a server action; it doesn't run in the playground`)}); }`;
       const contents = exportNames(code)
@@ -279,7 +341,8 @@ const stubs: BunPlugin = {
     build.onResolve({ filter: new RegExp(`^(${names.join("|")})$`) }, (args) => ({ path: args.path, namespace: "myc-stub" }));
     build.onLoad({ filter: /.*/, namespace: "myc-stub" }, (args) => ({ contents: STUBS[args.path]!, loader: "jsx" }));
   },
-};
+  };
+}
 
 /** Desktop bridges (Electron preload, Wails, Tauri) don't exist in a browser: calls resolve to nothing. */
 /** The names an Electron preload exposes on window, read from its contextBridge.exposeInMainWorld calls. */
@@ -311,48 +374,24 @@ const SHIM = (names: string[]) => `(() => {
   window.__TAURI_INTERNALS__ ??= { invoke: () => Promise.resolve(null), transformCallback: () => 0, metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } } };
 })();`;
 
+// The page around one rendered component. Its values are literal on purpose: custom properties set here would leak
+// into the component's own stylesheet, which may use the same names. gusteau-ignore-start
 const PAGE_CSS = `body{margin:0;padding:24px;font-family:system-ui,sans-serif}
 .myc-example+.myc-example{margin-top:24px}
 .myc-label{font:12px ui-monospace,monospace;color:#888;margin-bottom:8px}
 .myc-error{font:12px/1.5 ui-monospace,monospace;color:#c0392b;white-space:pre-wrap;margin:0}`;
+// gusteau-ignore-end
 
 /**
  * Reports the page's height to an embedding page, so iframes can fit their content, and whether the component drew
  * anything: an example whose content has no size and no text is empty. A build error or a crash isn't.
  */
-const RESIZE = (slug: string) => `const drawn = () => [...document.querySelectorAll("#root .myc-example")].some((s) =>
+const RESIZE = (slug: string, at?: string) => `const drawn = () => [...document.querySelectorAll("#root .myc-example")].some((s) =>
   [...s.childNodes].some((n) => n.nodeType === 3 ? n.textContent.trim() !== "" : !n.classList?.contains("myc-label") && (n.getBoundingClientRect().width > 0 || n.getBoundingClientRect().height > 0)));
-const report = () => parent.postMessage({ myc: { slug: ${JSON.stringify(slug)}, height: document.documentElement.scrollHeight, empty: !drawn() && !document.querySelector(".myc-error") } }, "*");
+const report = () => parent.postMessage({ myc: { slug: ${JSON.stringify(slug)}, at: ${JSON.stringify(at ?? "")}, height: Math.ceil(document.body.getBoundingClientRect().height), empty: !drawn() && !document.querySelector(".myc-error") } }, "*");
 new ResizeObserver(report).observe(document.body);
 new MutationObserver(report).observe(document.body, { childList: true, subtree: true });
 new EventSource("/events").onmessage = () => location.reload();`;
-
-/**
- * A card's frame on the index: a quiet pulse while its component builds, then the frame fades in at its height.
- * One that draws nothing says so once it has stayed empty a moment (React may not have drawn on the first report).
- */
-const STAGE_CSS = `.stage{position:relative;height:160px;background:var(--color-surface);transition:height var(--duration-base) var(--easing)}
-.stage:not(.ready){animation:myc-wait calc(var(--duration-slow) * 4) var(--easing) infinite alternate}
-@keyframes myc-wait{to{background:var(--color-bg)}}
-.stage iframe{display:block;width:100%;height:100%;border:0;opacity:0;transition:opacity var(--duration-base) var(--easing)}
-.stage.ready iframe{opacity:1}
-.none{position:absolute;inset:0;display:grid;place-items:center;font-size:var(--type-sm);color:var(--color-muted);opacity:0;pointer-events:none;transition:opacity var(--duration-base) var(--easing)}
-.stage.empty{height:var(--space-5)}.stage.empty .none{opacity:1}.stage.empty iframe{opacity:0}
-@media (prefers-reduced-motion:reduce){.stage,.stage iframe,.none{transition:none}.stage:not(.ready){animation:none}}`;
-
-const STAGE_JS = `const waits = new Map();
-addEventListener("message", (e) => {
-  const m = e.data?.myc;
-  if (!m) return;
-  for (const stage of document.querySelectorAll(".stage[data-slug='" + m.slug + "']")) {
-    clearTimeout(waits.get(stage));
-    if (!m.empty) {
-      stage.classList.remove("empty");
-      stage.classList.add("ready");
-      stage.style.height = Math.min(m.height, 640) + "px";
-    } else waits.set(stage, setTimeout(() => (stage.classList.add("ready", "empty"), stage.style.height = ""), 400));
-  }
-});`;
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&${{ "&": "amp", "<": "lt", ">": "gt", '"': "quot" }[c]};`);
 
@@ -388,10 +427,17 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
   const dir = frontend ? join(root, frontend, "node_modules", ".cache", "myc-play") : join(root, PLAY_DIR);
   const up = relative(dir, root).split(sep).join("/");
   const listeners = new Set<ReadableStreamDefaultController>();
+  const snapshots = new Snapshots(root);
+  // Notes and pictures typed on the sheet aren't code: writing them mustn't reload every frame.
+  const reviewDir = () => dirname(reviewPath(root));
+  const isReviewFile = (file: string) => {
+    const abs = resolve(root, file);
+    return abs === reviewPath(root) || abs.startsWith(join(reviewDir(), "shots") + sep);
+  };
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const watcher = watch(root, { recursive: true }, (_event, file) => {
-    if ((file && IGNORED.test(file)) || !changedSince(root, file, read)) return;
+    if ((file && (IGNORED.test(file) || isReviewFile(file))) || !changedSince(root, file, read)) return;
     library = undefined;
     clearTimeout(timer);
     timer = setTimeout(() => {
@@ -399,37 +445,41 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
     }, 80);
   });
 
-  /** Bundles one component; a string is the reason it can't render. */
-  async function build(slug: string): Promise<Build | string> {
+  /** Files a render loads besides what its root imports: global CSS, setup, the wrapper, the example file. */
+  function renderInputs(slug: string): string[] {
+    const cfg = renderConfig(root).render ?? {};
+    const wrapper = cfg.wrapper?.split("#")[0];
+    const examples = `.mycelium/examples/${slug}.tsx`;
+    return [...(cfg.css ?? []), ...(cfg.setup ?? []), ...(wrapper ? [wrapper] : []), ...(existsSync(join(root, examples)) ? [examples] : [])];
+  }
+
+  /** Bundles one component, as it is or as an approved snapshot holds it; a string is the reason it can't render. */
+  async function build(slug: string, at?: string): Promise<Build | string> {
     const r = lib().resolve(slug);
     if (!r) return `no component named ${slug}`;
-    if (r.status === "orphaned") return `${slug}'s root ${r.root.file}#${r.root.symbol} is gone; myc check says where it went`;
+    const why = unrenderable(lib(), r);
+    if (why) return why;
+    const snap = at ? snapshots.get(at) : undefined;
+    if (at && !snap) return `no snapshot ${at} on this machine`;
     const c = lib()
       .allCandidates()
-      .find((c) => c.file === r.root.file && c.symbol === r.root.symbol);
-    if (!c) return `${r.root.file}#${r.root.symbol} isn't a component, so there's nothing to render`;
-    if (!c.exported) return `${r.root.file}#${r.root.symbol} isn't exported, so the playground can't import it`;
-    if (c.file.endsWith(".go")) {
-      return `${slug} is a terminal view written in Go, which a browser can't render; myc show ${slug} prints its code`;
-    }
-    if (c.file.endsWith(".swift")) {
-      return `${slug} is a SwiftUI view: it renders in Xcode's previews, not a browser. Its #Preview blocks are part of myc show ${slug}`;
-    }
+      .find((c) => c.file === r.root.file && c.symbol === r.root.symbol)!;
     mkdirSync(dir, { recursive: true });
     if (!existsSync(join(dir, ".gitignore"))) writeFileSync(join(dir, ".gitignore"), "*\n");
     const path = join(dir, `${slug}.tsx`);
     const callbacks = (lib().ws.props?.(r.root) ?? []).filter((p) => p.callable).map((p) => p.name);
     const source = entrySource(root, { ...r.entry, root: r.root }, { ...c, callbacks }, renderConfig(root), up);
     if (!existsSync(path) || readFileSync(path, "utf8") !== source) writeFileSync(path, source);
+    const overlay = snap && overlayOf(root, snapshots, snap);
     try {
       const out = await Bun.build({
         entrypoints: [path],
         target: "browser",
         naming: { entry: "[name].[ext]", chunk: "[name]-[hash].[ext]", asset: "[name]-[hash].[ext]" },
-        publicPath: `/out/${slug}/`,
+        publicPath: `/out/${at ? `${slug}@${at}` : slug}/`,
         define: { "process.env.NODE_ENV": '"development"' },
         jsx: { runtime: "automatic" },
-        plugins: [stubs, aliases(paths), stylesheets(styles)],
+        plugins: [...(overlay ? [overlaid(overlay)] : []), stubs(overlay), aliases(paths), stylesheets(styles, overlay)],
         throw: false,
       });
       if (!out.success) return out.logs.map((l) => String(l)).join("\n");
@@ -440,37 +490,48 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
     }
   }
 
-  async function page(slug: string): Promise<Response> {
-    const b = await build(slug);
-    if (typeof b !== "string") builds.set(slug, b);
-    const head = typeof b === "string" ? "" : b.css.map((f) => `<link rel="stylesheet" href="/out/${slug}/${f}">`).join("");
+  async function page(slug: string, at?: string): Promise<Response> {
+    const key = at ? `${slug}@${at}` : slug;
+    const b = await build(slug, at);
+    if (typeof b !== "string") builds.set(key, b);
+    const head = typeof b === "string" ? "" : b.css.map((f) => `<link rel="stylesheet" href="/out/${key}/${f}">`).join("");
     const body =
       typeof b === "string"
         ? `<pre class="myc-error">${esc(b)}</pre>`
-        : `<div id="root"></div><script type="module" src="/out/${slug}/${slug}.js"></script>`;
+        : `<div id="root"></div><script type="module" src="/out/${key}/${slug}.js"></script>`;
     return html(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(slug)}</title>
-<style>${PAGE_CSS}</style><script>${shim}</script>${head}</head><body>${body}<script>${RESIZE(slug)}</script></body></html>`);
+<style>${PAGE_CSS}</style><script>${shim}</script>${head}</head><body>${body}<script>${RESIZE(slug, at)}</script></body></html>`);
   }
 
+  /** The sheet as data, for the page and for a harness drawing its own. */
+  function sheet() {
+    return sheetOf(root, lib(), snapshots, { name: projectName(root), css: renderConfig(root).render?.css ?? [] });
+  }
+
+  /** What the user says on an item; an approval of a component keeps a snapshot of it as it is. */
+  function said(id: string, body: Said) {
+    const snap = body.verdict === "approve" && store.get(id) ? snapshots.take(lib(), id, renderInputs(id)) : undefined;
+    return say(root, id, body, snap?.id);
+  }
+
+  /** Keep new: approve what it is now. Keep old: put its own files back as approved; shared ones are left, and said. */
+  function keep(id: string, which: string) {
+    if (which === "new") return { review: said(id, { verdict: "approve", text: "Kept the new version." }) };
+    const approved = loadReview(root).items[id]?.approved;
+    const snap = approved && snapshots.get(approved.snapshot);
+    if (!snap) return { error: `${id} has no approved version on this machine` };
+    const { restored, skipped } = snapshots.restore(snap);
+    library = undefined;
+    const text = [
+      `Kept the approved version${restored.length ? `: put back ${restored.join(", ")}` : ""}.`,
+      ...(skipped.length ? [`Not put back, since other code shares them: ${skipped.join(", ")}.`] : []),
+    ].join(" ");
+    return { review: say(root, id, { text }), restored, skipped };
+  }
+
+  /** The design sheet: drawn in the browser from /api/sheet, its frame in the playground's own tokens. */
   function index(): Response {
-    const cards = store
-      .all()
-      .map(
-        (e) => `<article><header><a href="/c/${e.slug}">${esc(e.name)}</a><code>${e.slug}</code></header>
-${e.note ? `<p>${esc(e.note)}</p>` : ""}<div class="stage" data-slug="${e.slug}"><iframe src="/c/${e.slug}" loading="lazy"></iframe><span class="none">Renders nothing</span></div></article>`,
-      )
-      .join("\n");
-    return html(`<!doctype html><html><head><meta charset="utf-8"><title>mycelium</title><style>
-${TOKENS}
-body{margin:0;padding:32px;font-family:system-ui,sans-serif;background:#f6f6f4;color:#222}
-h1{font-size:18px;margin:0 0 24px}main{display:grid;gap:20px;align-items:start;grid-template-columns:repeat(auto-fill,minmax(360px,1fr))}
-article{background:#fff;border:1px solid #e3e3df;border-radius:10px;overflow:hidden}
-header{display:flex;justify-content:space-between;align-items:baseline;gap:12px;padding:12px 16px;border-bottom:1px solid #eee}
-header a{font-weight:600;color:inherit;text-decoration:none}code{font-size:12px;color:#888}
-p{margin:0;padding:8px 16px 0;font-size:13px;color:#555}
-${STAGE_CSS}
-</style></head><body><h1>mycelium · ${store.all().length} components</h1><main>${cards || "<p>the library is empty; myc add registers components</p>"}</main>
-<script>${STAGE_JS}</script></body></html>`);
+    return html((SHEET as unknown as string).replace("/*TOKENS*/", TOKENS));
   }
 
   const serve = (port: number) =>
@@ -482,7 +543,8 @@ ${STAGE_CSS}
     });
 
   async function fetch(req: Request): Promise<Response> {
-    const { pathname } = new URL(req.url);
+    const url = new URL(req.url);
+    const { pathname } = url;
     if (pathname === "/") return index();
     if (pathname === "/api/components") {
       return Response.json(
@@ -505,9 +567,29 @@ ${STAGE_CSS}
         { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } },
       );
     }
+    if (pathname === "/api/sheet") return Response.json(sheet());
+    if (pathname === "/api/design/review") {
+      if (req.method !== "POST") return Response.json(loadReview(root));
+      const body = (await req.json().catch(() => ({}))) as Said & { id?: unknown };
+      if (typeof body.id !== "string" || !body.id) return Response.json({ ok: false, error: "which item?" }, { status: 400 });
+      return Response.json(said(body.id, body));
+    }
+    if (pathname === "/api/design/keep" && req.method === "POST") {
+      const body = (await req.json().catch(() => ({}))) as { id?: unknown; keep?: unknown };
+      if (typeof body.id !== "string" || (body.keep !== "new" && body.keep !== "old")) {
+        return Response.json({ ok: false, error: "keep takes an id and new or old" }, { status: 400 });
+      }
+      const r = keep(body.id, body.keep);
+      return Response.json(r, { status: "error" in r ? 409 : 200 });
+    }
+    if (pathname === "/api/design/shot") {
+      const name = url.searchParams.get("name") ?? "";
+      const f = /^shots\/[a-z0-9.-]+$/i.test(name) ? Bun.file(join(dirname(reviewPath(root)), name)) : undefined;
+      return f && (await f.exists()) ? new Response(f) : new Response("no such picture", { status: 404 });
+    }
     const c = pathname.match(/^\/c\/([a-z0-9-]+)$/);
-    if (c) return page(c[1]!);
-    const o = pathname.match(/^\/out\/([a-z0-9-]+)\/([^/]+)$/);
+    if (c) return page(c[1]!, url.searchParams.get("at") ?? undefined);
+    const o = pathname.match(/^\/out\/([a-z0-9@-]+)\/([^/]+)$/);
     const file = o && builds.get(o[1]!)?.files.get(o[2]!);
     if (file) return new Response(file, { headers: { "cache-control": "no-store" } });
     return new Response("not found", { status: 404 });

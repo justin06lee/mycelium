@@ -352,6 +352,23 @@ export class TsWorkspace implements Workspace {
     return rev;
   }
 
+  inputs(files: string[]): string[] {
+    const seen = new Set<string>();
+    const stack = files.map((f) => this.abs(f));
+    while (stack.length) {
+      const f = stack.pop()!;
+      if (seen.has(f) || !existsSync(f) || !statSync(f).isFile()) continue;
+      seen.add(f);
+      for (const e of this.edgesOf(f)) stack.push(e.to);
+      if (STYLE_EXT.has(extname(f))) {
+        for (const m of readFileSync(f, "utf8").matchAll(/@import\s+(?:url\()?\s*["']([^"']+)["']/g)) {
+          if (m[1]!.startsWith(".")) stack.push(resolve(dirname(f), m[1]!));
+        }
+      }
+    }
+    return [...seen].filter((f) => !relative(this.root, f).startsWith("..")).map((f) => this.rel(f)).sort();
+  }
+
   usedBy(root: RootRef): string[] {
     const abs = this.abs(root.file);
     const sf = this.files.get(abs);

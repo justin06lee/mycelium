@@ -29,7 +29,7 @@ async function call(name: string, args: Record<string, unknown> = {}) {
 
 test("the tools mirror the commands", async () => {
   const { tools } = await client.listTools();
-  expect(tools.map((t) => t.name).sort()).toEqual(["add", "check", "edit", "list", "play", "remove", "scan", "search", "show"]);
+  expect(tools.map((t) => t.name).sort()).toEqual(["add", "check", "edit", "list", "play", "remove", "restore", "scan", "search", "sheet", "show"]);
   expect(client.getInstructions()).toContain("show to read a component's code");
 });
 
