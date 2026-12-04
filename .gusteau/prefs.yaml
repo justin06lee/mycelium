@@ -1,1 +1,10 @@
-[]
+- id: p-2lmjkr
+  says: "Feedback on a design is typed into a box per item, with a verdict; that is the most precise way"
+  scope: project
+  strength: lean
+  topic: review.text-box
+  source: review
+  evidence:
+    - project: mycelium
+      quote: honestly typing into a box is the best and the most precise way
+      at: 2026-12-04
