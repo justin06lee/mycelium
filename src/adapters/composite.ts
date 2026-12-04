@@ -36,6 +36,15 @@ export class CompositeWorkspace implements Workspace {
   props(root: RootRef): Prop[] | undefined {
     return this.of(root.file)?.props?.(root);
   }
+
+  inputs(files: string[]): string[] {
+    const out = new Set<string>();
+    for (const p of this.parts) {
+      const mine = files.filter((f) => this.of(f) === p.ws);
+      if (mine.length) for (const f of p.ws.inputs?.(mine) ?? mine) out.add(f);
+    }
+    return [...out].sort();
+  }
 }
 
 /** The frontend folder of a Wails app, or undefined when the project isn't one. */

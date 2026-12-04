@@ -1,0 +1,283 @@
+<!doctype html>
+<!-- The design sheet `myc play` serves: every registered component by level, smallest first, drawn live from the
+     code, each with a verdict and a thread. It reads /api/sheet, and writes notes and verdicts through
+     /api/design/review into the review file gusteau keeps. An item that changed since it was approved shows both
+     versions side by side; Keep new approves what it is now, Keep old puts its own files back. -->
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>design sheet</title>
+<style>
+/*TOKENS*/
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--color-bg); color: var(--color-text); font-family: system-ui, sans-serif; font-size: var(--type-body); line-height: var(--leading); }
+.sheet { max-width: calc(var(--space-5) * 26); margin: 0 auto; padding: var(--space-5) var(--space-4); }
+h1, h2, h3 { margin: 0; line-height: var(--leading-tight); }
+h1 { font-size: var(--type-md); }
+h2 { font-size: var(--type-md); margin-top: var(--space-5); }
+h3 { font-size: var(--type-body); }
+code { font-family: ui-monospace, monospace; font-size: var(--type-xs); color: var(--color-muted); }
+nav { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-3); }
+nav a { color: var(--color-text); text-decoration: none; font-size: var(--type-sm); padding: var(--space-1) var(--space-3); border-radius: var(--radius-lg); background: var(--color-surface); border: 1px solid var(--color-border); transition: background-color var(--duration-fast) var(--easing); }
+nav a:hover { background: var(--color-border); }
+.s-items { display: grid; grid-template-columns: repeat(auto-fill, minmax(calc(var(--space-5) * 7.5), 1fr)); gap: var(--space-3); align-items: start; margin-top: var(--space-3); }
+.s-item { background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-lg); overflow: hidden; display: flex; flex-direction: column; animation: s-in var(--duration-base) var(--easing); transition: opacity var(--duration-base) var(--easing); }
+.s-item.wide { grid-column: 1 / -1; }
+.s-item.leaving { opacity: 0; }
+@keyframes s-in { from { opacity: 0; } }
+.s-item > header { display: flex; justify-content: space-between; align-items: baseline; gap: var(--space-3); padding: var(--space-3) var(--space-3) 0; }
+.s-note { margin: var(--space-1) var(--space-3) 0; font-size: var(--type-sm); color: var(--color-muted); }
+.s-body { margin-top: var(--space-3); border-top: 1px solid var(--color-border); }
+.s-stages { display: grid; }
+.s-item.wide .s-stages { grid-template-columns: 1fr 1fr; gap: 1px; background: var(--color-border); }
+figure { margin: 0; background: var(--color-surface); }
+figcaption { font-size: var(--type-xs); color: var(--color-muted); padding: var(--space-2) var(--space-3) 0; }
+.s-frame { position: relative; height: calc(var(--space-5) * 3.5); transition: height var(--duration-base) var(--easing); }
+.s-frame:not(.ready) { animation: s-wait calc(var(--duration-slow) * 4) var(--easing) infinite alternate; }
+@keyframes s-wait { to { background: var(--color-bg); } }
+.s-frame iframe { display: block; width: 100%; height: 100%; border: 0; opacity: 0; transition: opacity var(--duration-base) var(--easing); }
+.s-frame.ready iframe { opacity: 1; }
+.s-none { position: absolute; inset: 0; display: grid; place-items: center; font-size: var(--type-sm); color: var(--color-muted); opacity: 0; pointer-events: none; transition: opacity var(--duration-base) var(--easing); }
+.s-frame.empty { height: var(--space-5); }
+.s-frame.empty .s-none { opacity: 1; }
+.s-frame.empty iframe { opacity: 0; }
+.s-why { margin: 0; padding: var(--space-3); font-size: var(--type-xs); color: var(--color-muted); white-space: pre-wrap; }
+.s-tokens { display: flex; flex-wrap: wrap; gap: var(--space-2) var(--space-4); padding: var(--space-3); }
+.s-token { display: flex; align-items: center; gap: var(--space-2); font-size: var(--type-sm); }
+.s-token span { color: var(--color-muted); }
+.s-swatch { width: var(--space-4); height: var(--space-4); border-radius: var(--radius-sm); outline: 1px solid var(--color-border); }
+.s-bar { height: var(--space-2); max-width: calc(var(--space-5) * 3); background: var(--color-accent); border-radius: var(--radius-sm); }
+.s-shape { width: var(--space-5); height: var(--space-5); background: var(--color-bg); outline: 1px solid var(--color-border); }
+.s-keep { display: flex; gap: var(--space-2); padding: var(--space-2) var(--space-3) 0; }
+.s-review { display: flex; flex-direction: column; gap: var(--space-2); padding: var(--space-2) var(--space-3) var(--space-3); font-size: var(--type-sm); }
+.s-verdicts { display: flex; gap: var(--space-2); }
+button { font: inherit; font-size: var(--type-sm); color: var(--color-text); background: transparent; border: 0; padding: var(--space-1) var(--space-3); border-radius: var(--radius-lg); cursor: pointer; transition: background-color var(--duration-fast) var(--easing), color var(--duration-fast) var(--easing); }
+button:hover { background: var(--color-border); }
+button.on { background: var(--color-accent); color: var(--color-on-accent); }
+.s-thread:empty { display: none; }
+.s-said { animation: s-in var(--duration-base) var(--easing); }
+.s-said b { margin-right: var(--space-1); }
+.s-said.claude { color: var(--color-muted); }
+.s-pics { display: flex; gap: var(--space-2); margin-top: var(--space-1); }
+.s-pics img { height: var(--space-5); border-radius: var(--radius-sm); cursor: zoom-in; }
+.s-line { font: inherit; color: var(--color-text); background: var(--color-bg); border: 0; border-radius: var(--radius-lg); padding: var(--space-2) var(--space-3); outline: 1px solid transparent; transition: outline-color var(--duration-fast) var(--easing); }
+.s-line:focus-visible, .s-line.dropping { outline-color: var(--color-accent); }
+.s-inbox { list-style: none; margin: var(--space-3) 0 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-1); font-size: var(--type-sm); }
+.s-inbox span { color: var(--color-muted); }
+::view-transition-group(*) { animation-duration: var(--duration-slow); animation-timing-function: var(--easing); }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header><h1></h1><nav></nav></header>
+  <main></main>
+</div>
+<script>
+const VERDICTS = [["approve", "Looks right"], ["change", "Change it"], ["discuss", "Discuss"]];
+const SECTIONS = [["tokens", "Tokens"], ["atom", "Atoms"], ["molecule", "Molecules"], ["organism", "Organisms"], ["template", "Templates"], ["page", "Pages"], ["unsorted", "Unsorted"]];
+const el = (tag, props = {}, ...kids) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids.filter((k) => k !== null && k !== undefined && k !== false));
+  return e;
+};
+const shot = (src) => (src.startsWith("data:") ? src : "/api/design/shot?name=" + encodeURIComponent(src));
+const cards = new Map();
+let data;
+
+// After something the user did, the sheet moves to its new layout rather than jumping (a card going wide or back).
+async function refresh(moved) {
+  const r = await fetch("/api/sheet").catch(() => null);
+  if (!r?.ok) return;
+  data = await r.json();
+  if (moved && document.startViewTransition) document.startViewTransition(draw);
+  else draw();
+}
+async function post(path, body) {
+  await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => null);
+  await refresh(true);
+}
+
+// ── sections ─────────────────────────────────────────────────────────
+const main = document.querySelector("main");
+const sections = new Map(SECTIONS.map(([id, title]) => {
+  const grid = el("div", { className: "s-items" });
+  const sec = el("section", { id, hidden: true }, el("h2", { textContent: title }), grid);
+  main.append(sec);
+  return [id, { sec, grid }];
+}));
+const inbox = el("ul", { className: "s-inbox" });
+const inboxSec = el("section", { id: "inbox", hidden: true }, el("h2", { textContent: "In the code, not on the sheet" }), inbox);
+main.append(inboxSec);
+
+// ── a frame: a live render that pulses while it builds and fits its content once drawn ──
+const waits = new Map();
+function frame(url, slug, at, caption) {
+  const box = el("div", { className: "s-frame" }, el("iframe", { src: url, loading: "lazy" }), el("span", { className: "s-none", textContent: "Renders nothing" }));
+  box.dataset.key = slug + "@" + (at || "");
+  return el("figure", {}, caption && el("figcaption", { textContent: caption }), box);
+}
+addEventListener("message", (e) => {
+  const m = e.data && e.data.myc;
+  if (!m) return;
+  for (const box of document.querySelectorAll('.s-frame[data-key="' + m.slug + "@" + (m.at || "") + '"]')) {
+    clearTimeout(waits.get(box));
+    if (!m.empty) {
+      box.classList.remove("empty");
+      box.classList.add("ready");
+      box.style.height = Math.min(m.height, 640) + "px";
+    } else waits.set(box, setTimeout(() => (box.classList.add("ready", "empty"), (box.style.height = "")), 400));
+  }
+});
+
+// ── the review under every item: verdicts, its thread, and a line to write on ──
+function review(id) {
+  const draft = "myc-sheet-draft:" + id;
+  let pics = [];
+  const verdicts = el("div", { className: "s-verdicts" });
+  const thread = el("div", { className: "s-thread" });
+  const line = el("input", { className: "s-line", placeholder: "A note on this… (paste or drop a picture)", value: localStorage.getItem(draft) || "" });
+  const send = async () => {
+    if (!line.value.trim() && !pics.length) return;
+    const text = line.value, images = pics;
+    line.value = "";
+    pics = [];
+    line.placeholder = "A note on this… (paste or drop a picture)";
+    localStorage.removeItem(draft);
+    await post("/api/design/review", { id, text, images });
+  };
+  const add = (files) => [...files].filter((f) => f.type.startsWith("image/")).forEach((f) => {
+    const r = new FileReader();
+    r.onload = () => { pics.push(String(r.result)); line.placeholder = pics.length + " picture(s) to send"; };
+    r.readAsDataURL(f);
+  });
+  line.oninput = () => (line.value ? localStorage.setItem(draft, line.value) : localStorage.removeItem(draft));
+  // (a handler property that returns false cancels the key, so these return nothing)
+  line.onkeydown = (e) => { if (e.key === "Enter") send(); };
+  line.onblur = () => { if (!pics.length) send(); };
+  line.onpaste = (e) => { if (e.clipboardData.files.length) { e.preventDefault(); add(e.clipboardData.files); } };
+  line.ondragover = (e) => { e.preventDefault(); line.classList.add("dropping"); };
+  line.ondragleave = () => line.classList.remove("dropping");
+  line.ondrop = (e) => { e.preventDefault(); line.classList.remove("dropping"); add(e.dataTransfer.files); };
+  let said = "";
+  return {
+    root: el("div", { className: "s-review" }, verdicts, thread, line),
+    update(item) {
+      verdicts.replaceChildren(...VERDICTS.map(([v, label]) =>
+        el("button", { textContent: label, className: item.verdict === v ? "on" : "", onclick: () => post("/api/design/review", { id, verdict: item.verdict === v ? null : v }) })));
+      const sig = JSON.stringify(item.thread);
+      if (sig === said) return;
+      const before = said ? JSON.parse(said).length : 0;
+      said = sig;
+      thread.replaceChildren(...item.thread.map((m, i) => el("div", { className: "s-said " + (m.author === "you" ? "you" : "claude") + (i < before ? " seen" : "") },
+        el("b", { textContent: m.author === "you" ? "You" : "Claude" }), m.text,
+        m.images && m.images.length && el("div", { className: "s-pics" }, ...m.images.map((src) => el("img", { src: shot(src), onclick: () => open(shot(src)) }))))));
+      for (const n of thread.querySelectorAll(".seen")) n.style.animation = "none";
+    },
+  };
+}
+
+// ── cards ────────────────────────────────────────────────────────────
+function componentCard(item) {
+  const name = el("h3"), code = el("code", { textContent: item.slug }), note = el("p", { className: "s-note" });
+  const body = el("div", { className: "s-body" });
+  const keep = el("div", { className: "s-keep" },
+    el("button", { textContent: "Keep new", onclick: () => post("/api/design/keep", { id: item.slug, keep: "new" }) }),
+    el("button", { textContent: "Keep old", onclick: () => post("/api/design/keep", { id: item.slug, keep: "old" }) }));
+  const r = review(item.slug);
+  const root = el("article", { className: "s-item" }, el("header", {}, name, code), note, body, keep, r.root);
+  let drawn = "";
+  return {
+    root,
+    update(item) {
+      name.textContent = item.name;
+      note.textContent = item.note;
+      note.hidden = !item.note;
+      const before = item.changed && item.changed.before;
+      const sig = JSON.stringify([item.render, before, item.why]);
+      if (sig !== drawn) {
+        drawn = sig;
+        if (!item.render) body.replaceChildren(el("pre", { className: "s-why", textContent: item.why || "" }));
+        else if (before) body.replaceChildren(el("div", { className: "s-stages" }, frame(before, item.slug, before.split("at=")[1], "Approved"), frame(item.render, item.slug, "", "Now")));
+        else body.replaceChildren(el("div", { className: "s-stages" }, frame(item.render, item.slug, "")));
+      }
+      root.classList.toggle("wide", !!before);
+      keep.hidden = !item.changed;
+      r.update(item);
+    },
+  };
+}
+
+function tokenCard(group) {
+  const list = el("div", { className: "s-tokens" });
+  const r = review(group.id);
+  const root = el("article", { className: "s-item" + (group.id === "tokens-color" ? " wide" : "") }, el("header", {}, el("h3", { textContent: group.title }), el("code", { textContent: group.id })), el("div", { className: "s-body" }, list), r.root);
+  let drawn = "";
+  const sample = (t) => {
+    const i = (cls, style) => Object.assign(el("i", { className: cls }), { style });
+    if (group.id === "tokens-color") return i("s-swatch", "background:" + t.value);
+    if (group.id === "tokens-space") return i("s-bar", "width:" + t.value);
+    if (group.id === "tokens-type") return Object.assign(el("span", { textContent: "The quick brown fox" }), { style: "color:inherit;font-size:" + t.value });
+    if (group.id === "tokens-shape") return i("s-shape", "border-radius:" + t.value);
+    return null;
+  };
+  return {
+    root,
+    update(g) {
+      const sig = JSON.stringify(g.tokens);
+      if (sig !== drawn) {
+        drawn = sig;
+        list.replaceChildren(...g.tokens.map((t) => el("div", { className: "s-token" }, sample(t), el("code", { textContent: t.name }), el("span", { textContent: t.value }))));
+      }
+      r.update(g);
+    },
+  };
+}
+
+function place(grid, ids) {
+  ids.forEach((id, i) => {
+    const node = cards.get(id).root;
+    if (grid.children[i] !== node) grid.insertBefore(node, grid.children[i] || null);
+  });
+}
+
+function draw() {
+  document.title = data.name + " · design sheet";
+  document.querySelector("h1").textContent = data.name;
+  const want = new Map();
+  for (const g of data.tokens) want.set(g.id, { section: "tokens", make: tokenCard, value: g });
+  for (const item of data.items) want.set(item.slug, { section: item.level || "unsorted", make: componentCard, value: item });
+  for (const [id, card] of cards) {
+    if (want.has(id)) continue;
+    cards.delete(id);
+    card.root.classList.add("leaving");
+    setTimeout(() => card.root.remove(), 200);
+  }
+  const bySection = new Map(SECTIONS.map(([id]) => [id, []]));
+  for (const [id, w] of want) {
+    if (!cards.has(id)) cards.set(id, w.make(w.value));
+    cards.get(id).update(w.value);
+    bySection.get(w.section).push(id);
+  }
+  const nav = [];
+  for (const [id, title] of SECTIONS) {
+    const { sec, grid } = sections.get(id);
+    place(grid, bySection.get(id));
+    sec.hidden = bySection.get(id).length === 0;
+    if (!sec.hidden) nav.push(el("a", { href: "#" + id, textContent: title }));
+  }
+  inbox.replaceChildren(...data.inbox.map((c) => el("li", {}, el("code", { textContent: c.file + "#" + c.symbol }), " ", el("span", { textContent: c.kind + " → " + c.suggested }))));
+  inboxSec.hidden = data.inbox.length === 0;
+  if (!inboxSec.hidden) nav.push(el("a", { href: "#inbox", textContent: "Not on the sheet" }));
+  document.querySelector("nav").replaceChildren(...nav);
+}
+
+refresh();
+let soon;
+new EventSource("/events").onmessage = () => { clearTimeout(soon); soon = setTimeout(refresh, 150); };
+setInterval(() => { if (document.visibilityState === "visible") refresh(); }, 5000);
+</script>
+</body>
+</html>

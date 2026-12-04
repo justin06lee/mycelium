@@ -10,7 +10,7 @@ import { Workspaces } from "./workspaces.ts";
 
 const INSTRUCTIONS = `mycelium keeps a library of a project's UI components: each one has a slug, a name, a note and a root declaration (file#Symbol). The files it spans, the files it shares with other code and the components it renders are traced from the code on every call, so they are never stale.
 Start with list to see what exists, or search for what you need, then show to read a component's code from every file it spans, instead of searching the codebase. Use scan to find components that aren't registered yet and add to register one. After editing code, check finds every component again and reports what changed, moved or is gone; check with update records the new state.
-play serves every component rendered live from the code, with its examples (named prop sets set through add or edit), and returns their URLs to open in a browser.
+play serves the design sheet: every component rendered live from the code by level, with its examples (named prop sets set through add or edit), where the user gives each a verdict and notes. sheet reads the same as data.
 Every tool takes dir, the project directory; it defaults to the directory the server was started in.`;
 
 const dir = z.string().optional().describe("Project directory; defaults to where the server was started");
@@ -115,6 +115,7 @@ export function server(cwd: string): McpServer {
         aliases: list("Other names people use for it"),
         pins: list("Files to attach by hand that tracing can't see, such as global CSS"),
         examples: examples("Named prop sets to render it with in play, e.g. [{name: 'empty', props: {items: []}}]"),
+        level: z.enum(["atom", "molecule", "organism", "template", "page", "none"]).optional().describe("Its level on the design sheet; none takes it off"),
         dir,
         json,
       },
@@ -133,6 +134,7 @@ export function server(cwd: string): McpServer {
           ["alias", a.aliases],
           ["pin", a.pins],
           ["example", exampleFlags(a.examples)],
+          ["level", a.level],
         ],
         a.slug ? [a.slug] : [],
       ),
@@ -153,6 +155,7 @@ export function server(cwd: string): McpServer {
         unpin: list("Files to unpin"),
         examples: examples("Examples to add, replacing any of the same name"),
         unexample: list("Names of examples to remove"),
+        level: z.enum(["atom", "molecule", "organism", "template", "page", "none"]).optional().describe("Its level on the design sheet; none takes it off"),
         dir,
         json,
       },
@@ -173,6 +176,7 @@ export function server(cwd: string): McpServer {
           ["unpin", a.unpin],
           ["example", exampleFlags(a.examples)],
           ["unexample", a.unexample],
+          ["level", a.level],
         ],
         [a.slug],
       ),
@@ -186,6 +190,26 @@ export function server(cwd: string): McpServer {
       annotations: write,
     },
     (a) => call(a, "check", [["update", a.update]]),
+  );
+  mcp.registerTool(
+    "sheet",
+    {
+      description:
+        "The design sheet: registered components by level (atom to page) with the user's verdicts and threads, the ones that changed since the user approved them, the project's tokens, and components not on the sheet yet. The user answers on the sheet; read their notes with gusteau review.",
+      inputSchema: { dir, json },
+      annotations: read,
+    },
+    (a) => call(a, "sheet", []),
+  );
+  mcp.registerTool(
+    "restore",
+    {
+      description:
+        "Put a component's own files back as the user approved them, when they chose the approved version over the new one. Files it shares with other code are left alone and listed.",
+      inputSchema: { slug: z.string(), to: z.string().optional().describe("A snapshot id; defaults to the approved one"), dir, json },
+      annotations: { ...write, destructiveHint: true },
+    },
+    (a) => call(a, "restore", [["to", a.to]], [a.slug]),
   );
   mcp.registerTool(
     "remove",

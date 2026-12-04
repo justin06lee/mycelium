@@ -1,12 +1,17 @@
 #!/usr/bin/env bun
 import { existsSync } from "node:fs";
-import { basename, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import pkg from "../package.json" with { type: "json" };
 import { Library, type Resolved } from "./engine.ts";
 import { openWorkspace } from "./open.ts";
 import { search, words } from "./search.ts";
+import { projectName, renderConfig } from "./play.ts";
+import { loadReview } from "./review.ts";
+import { sheetOf } from "./sheet.ts";
+import { Snapshots } from "./snapshots.ts";
+import { humanize, suggest } from "./suggest.ts";
 import { findRoot, Store } from "./store.ts";
-import type { Candidate, Chunk, Entry, Example, RootRef, Workspace } from "./types.ts";
+import { type Chunk, type Entry, type Example, LEVELS, type Level, type RootRef, type Workspace } from "./types.ts";
 
 const HELP = `myc: live, named handles on the components of a codebase
 
@@ -19,13 +24,17 @@ usage: myc [-C <dir>] <command> [options] [--json]
   add [<slug>] <file[#Symbol]>  register a component by its root declaration
       [--name <text>] [--note <text>] [--tags a,b] [--alias <name>] [--pin <file>]
       [--example '<name>={"prop":1}']
+      [--level atom|molecule|organism|template|page]
   add --all [--tags a,b]        register everything scan lists, with its suggested slugs
   edit <slug>                   change an entry: --name --note --tags --alias --unalias
                                 --root <file[#Symbol]> --pin <file> --unpin <file>
-                                --example '<name>={json props}' --unexample <name>
+                                --example '<name>={json props}' --unexample <name> --level <level>
+  sheet                         the design sheet: components by level, their verdicts, what changed
+                                since it was approved, and what isn't on it yet
+  restore <slug> [--to <id>]    put a component's own files back as approved (Keep old)
   check [--update]              re-find every component after edits; --update records them
   remove <slug>                 unregister a component (the code is untouched)
-  play [--port 4777]            render every component live from the code, with its examples
+  play [--port 4777]            the design sheet in a browser: every component live, with its examples
   mcp                           serve these commands as MCP tools over stdio
 
   -C <dir>   run as if started in <dir>
@@ -34,6 +43,8 @@ usage: myc [-C <dir>] <command> [options] [--json]
 
 Only the root is stored. The files a component owns, the ones it shares and the
 components it renders are traced from the code on every lookup.`;
+
+const VERDICT_WORDS: Record<string, string> = { approve: "looks right", change: "change it", discuss: "discuss" };
 
 const BOOLEAN = new Set(["json", "all", "update", "no-code", "help", "version"]);
 const GLOBAL = ["json", "C", "help", "version"];
@@ -144,45 +155,11 @@ class Ctx {
 
 const ref = (r: RootRef) => `${r.file}#${r.symbol}`;
 
-function humanize(slug: string): string {
-  const s = words(slug).join(" ");
-  return s.charAt(0).toUpperCase() + s.slice(1);
-}
-
 /** One catalog line. The name only shows when it says something the slug doesn't. */
 function catalogLine(e: Entry): string {
   const named = e.name && e.name.toLowerCase() !== humanize(e.slug).toLowerCase();
   const head = named ? `${e.slug} (${e.name})` : e.slug;
   return e.note ? `${head} — ${e.note}` : named ? head : `${head} — ${ref(e.root)}`;
-}
-
-/** A slug for a candidate: its name for components, its route for Next.js pages and layouts. */
-function suggest(c: Candidate, taken: Set<string>): string {
-  let base: string;
-  if (c.file.endsWith(".go")) {
-    // A view method is named for itself, not its receiver; a model called just "model" by its package.
-    const name = c.symbol.slice(c.symbol.lastIndexOf(".") + 1);
-    base = words(name).join("-");
-    if (base === "model") base = [...words(c.file.split("/").at(-2) ?? ""), "model"].join("-");
-  } else if (c.kind === "component" || !/\.[cm]?[jt]sx?$/.test(c.file)) {
-    base = words(c.symbol === "default" ? basename(c.file, extname(c.file)) : c.symbol).join("-");
-  } else {
-    const parts = c.file.split("/");
-    const at = Math.max(parts.lastIndexOf("app"), parts.lastIndexOf("pages"));
-    const route = parts
-      .slice(at + 1, -1)
-      .filter((s) => !/^\(.*\)$/.test(s) && !s.startsWith("@"))
-      .flatMap(words);
-    const name = basename(c.file, extname(c.file));
-    if (parts[at] === "pages" && name !== "index" && !name.startsWith("_")) route.push(...words(name));
-    if (route.length === 0) route.push(c.kind === "layout" ? "root" : "home");
-    base = [...route, c.kind === "layout" ? "layout" : "page"].join("-");
-  }
-  base ||= "component";
-  let slug = base;
-  for (let n = 2; taken.has(slug); n++) slug = `${base}-${n}`;
-  taken.add(slug);
-  return slug;
 }
 
 /** `--example 'name={"title":"Hi"}'`: a named set of props; a bare name renders with none. */
@@ -206,6 +183,14 @@ function mergeExamples(base: Example[], add: Example[], drop: Set<string> = new 
   const byName = new Map(base.map((e) => [e.name, e]));
   for (const e of add) byName.set(e.name, e);
   return [...byName.values()].filter((e) => !drop.has(e.name));
+}
+
+/** `--level molecule`: where it sits on the design sheet; "none" takes it off its level. */
+function level(spec: string | undefined): Level | null | undefined {
+  if (spec === undefined) return undefined;
+  if (spec === "none" || spec === "") return null;
+  if (!(LEVELS as readonly string[]).includes(spec)) throw new Fail(`--level is one of ${LEVELS.join(", ")} (or none)`, 2);
+  return spec as Level;
 }
 
 function ranges(c: Chunk): string {
@@ -290,6 +275,7 @@ function describe(r: Resolved, code: boolean): string[] {
     lines.push(...field("removed", r.drift.removed));
   }
   if (e.pins.length) lines.push(...field("pinned", e.pins));
+  if (e.level) lines.push(...field("level", [e.level]));
   if (e.tags.length) lines.push(...field("tags", [e.tags.join(", ")]));
   if (e.aliases.length) lines.push(...field("aliases", [e.aliases.join(", ")]));
   if (e.examples?.length) lines.push(...field("examples", e.examples.map((x) => `${x.name} ${JSON.stringify(x.props)}`)));
@@ -324,7 +310,7 @@ function toJson(r: Resolved, code: boolean) {
 
 /** Registers every component scan lists, so any project has a library in one call; notes can come later. */
 function addAll(ctx: Ctx, pos: string[], flags: Flags): void {
-  const per = ["root", "name", "note", "alias", "pin", "example"].filter((f) => flags.has(f));
+  const per = ["root", "name", "note", "alias", "pin", "example", "level"].filter((f) => flags.has(f));
   if (pos.length || per.length) throw new Fail(`add --all registers everything scan lists, so it takes no ${pos.length ? "root" : `--${per[0]}`}`, 2);
   const taken = new Set(ctx.store.all().map((e) => e.slug));
   const now = new Date().toISOString();
@@ -334,6 +320,7 @@ function addAll(ctx: Ctx, pos: string[], flags: Flags): void {
     const entry: Entry = {
       slug,
       name: humanize(slug),
+      ...(c.kind === "screen" ? { level: "page" as const } : c.kind === "layout" ? { level: "template" as const } : {}),
       aliases: [],
       note: "",
       tags: flags.list("tags", true),
@@ -416,7 +403,7 @@ const COMMANDS: Record<string, { flags: string[]; run: Run }> = {
   },
 
   add: {
-    flags: ["root", "name", "note", "tags", "alias", "pin", "example", "all"],
+    flags: ["root", "name", "note", "tags", "alias", "pin", "example", "all", "level"],
     run(ctx, pos, flags) {
       if (flags.has("all")) return addAll(ctx, pos, flags);
       let slug = pos.find((p) => SLUG.test(p));
@@ -437,6 +424,7 @@ const COMMANDS: Record<string, { flags: string[]; run: Run }> = {
         name: flags.one("name") ?? humanize(slug),
         aliases: flags.list("alias"),
         note: flags.one("note") ?? "",
+        ...(level(flags.one("level")) ? { level: level(flags.one("level"))! } : {}),
         tags: flags.list("tags", true),
         root,
         pins: flags.list("pin").map((p) => ctx.path(p)),
@@ -451,11 +439,11 @@ const COMMANDS: Record<string, { flags: string[]; run: Run }> = {
   },
 
   edit: {
-    flags: ["root", "name", "note", "tags", "alias", "unalias", "pin", "unpin", "example", "unexample"],
+    flags: ["root", "name", "note", "tags", "alias", "unalias", "pin", "unpin", "example", "unexample", "level"],
     run(ctx, pos, flags) {
       const slug = pos[0];
       if (!slug || pos.length > 1) {
-        throw new Fail("usage: myc edit <slug> [--name --note --tags --alias --unalias --root --pin --unpin --example --unexample]", 2);
+        throw new Fail("usage: myc edit <slug> [--name --note --tags --alias --unalias --root --pin --unpin --example --unexample --level]", 2);
       }
       const before = ctx.store.get(slug) ?? notFound(ctx, slug);
       if (flags.names().every((n) => GLOBAL.includes(n))) throw new Fail("nothing to change; see myc help", 2);
@@ -465,6 +453,9 @@ const COMMANDS: Record<string, { flags: string[]; run: Run }> = {
       if (name !== undefined) e.name = name;
       if (note !== undefined) e.note = note;
       if (flags.has("tags")) e.tags = flags.list("tags", true);
+      const lv = level(flags.one("level"));
+      if (lv === null) delete e.level;
+      else if (lv) e.level = lv;
       const unalias = new Set(flags.list("unalias"));
       e.aliases = [...new Set([...e.aliases, ...flags.list("alias")])].filter((a) => !unalias.has(a));
       const unpin = new Set(flags.list("unpin").map((p) => ctx.path(p)));
@@ -522,6 +513,57 @@ const COMMANDS: Record<string, { flags: string[]; run: Run }> = {
       if (unregistered) text.push("", `${unregistered} exported components aren't registered; myc scan lists them`);
       ctx.print({ components: rows, unregistered }, text);
       return rows.some((r) => r.status === "orphaned") ? 1 : 0;
+    },
+  },
+
+  sheet: {
+    flags: [],
+    run(ctx) {
+      const sheet = sheetOf(ctx.root, ctx.lib, new Snapshots(ctx.root), { name: projectName(ctx.root), css: renderConfig(ctx.root).render?.css ?? [] });
+      const said = (verdict: string | null, thread: unknown[]) =>
+        [verdict ? VERDICT_WORDS[verdict] : "", thread.length ? `${thread.length} in its thread` : ""].filter(Boolean).join(", ");
+      const lines: string[] = [];
+      if (sheet.tokens.length) {
+        lines.push("Tokens");
+        for (const t of sheet.tokens) lines.push(`  ${t.id.padEnd(16)} ${t.tokens.length} token${t.tokens.length === 1 ? "" : "s"}${said(t.verdict, t.thread) ? `  · ${said(t.verdict, t.thread)}` : ""}`);
+      }
+      for (const { level, title } of [...sheet.levels, { level: null, title: "Unsorted" }]) {
+        const here = sheet.items.filter((i) => i.level === level);
+        if (!here.length) continue;
+        lines.push(...(lines.length ? [""] : []), title);
+        for (const i of here) {
+          const notes = [
+            said(i.verdict, i.thread),
+            i.changed ? `changed since approved: ${[...i.changed.own, ...i.changed.other].join(", ")}` : "",
+            i.render ? "" : "doesn't render in a browser",
+          ].filter(Boolean);
+          lines.push(`  ${i.slug} — ${i.name}${notes.length ? `  · ${notes.join(" · ")}` : ""}`);
+        }
+      }
+      if (sheet.inbox.length) {
+        lines.push(...(lines.length ? [""] : []), "Not on the sheet");
+        for (const c of sheet.inbox) lines.push(`  ${c.file}#${c.symbol} → ${c.suggested}`);
+      }
+      ctx.print(sheet, lines.length ? lines : "the sheet is empty; myc scan lists what can go on it");
+    },
+  },
+
+  restore: {
+    flags: ["to"],
+    run(ctx, pos, flags) {
+      const slug = pos[0];
+      if (!slug || pos.length > 1) throw new Fail("usage: myc restore <slug> [--to <snapshot>]", 2);
+      if (!ctx.store.get(slug)) notFound(ctx, slug);
+      const snapshots = new Snapshots(ctx.root);
+      const id = flags.one("to") ?? loadReview(ctx.root).items[slug]?.approved?.snapshot;
+      if (!id) throw new Fail(`${slug} has no approved version; approve it on the sheet first, or pass --to <snapshot>`);
+      const snap = snapshots.get(id);
+      if (!snap || snap.slug !== slug) throw new Fail(`no snapshot ${id} of ${slug} on this machine`);
+      const { restored, skipped } = snapshots.restore(snap);
+      ctx.print({ slug, snapshot: id, restored, skipped }, [
+        restored.length ? `put back ${restored.join(", ")}` : `${slug}'s own files are as approved already`,
+        ...(skipped.length ? [`not put back, since other code shares them: ${skipped.join(", ")}`] : []),
+      ]);
     },
   },
 

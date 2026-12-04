@@ -56,8 +56,9 @@ test("a component renders from its own code with its examples", async () => {
   const api = JSON.parse((await get("/api/components")).text);
   expect(api).toEqual([expect.objectContaining({ slug: "card", examples: ["basic"], url: `${p.url}c/card` })]);
   const index = (await get("/")).text;
-  expect(index).toContain('<div class="stage" data-slug="card"><iframe src="/c/card"');
-  // The page's chrome draws from the exported tokens, and each render reports whether it drew anything.
+  // The index is the design sheet, drawn from /api/sheet in the playground's own tokens; each render reports
+  // whether it drew anything.
+  expect(index).toContain("/api/sheet");
   expect(index).toContain("--color-surface:");
   expect(page.text).toContain("empty: !drawn()");
 });
