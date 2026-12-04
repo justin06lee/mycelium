@@ -241,6 +241,8 @@ bun run build    # bin/myc
 make grammars    # rebuild grammars/tree-sitter-swift.wasm (needs the tree-sitter CLI)
 ```
 
+CI runs the same typecheck, tests and build on every push to `master` and every pull request (`.github/workflows/test.yml`).
+
 The playground's own page draws from design tokens kept with [gusteau](https://github.com/justin06lee/gusteau) in `.gusteau/tokens.json`. `src/play-tokens.css` is generated from them (`gusteau export --out src/play-tokens.css`) and bundled into the binary; edit the tokens, not the file.
 
 The Swift grammar is committed prebuilt because its npm package ships no wasm; `make grammars` rebuilds it from tree-sitter-swift 0.7.1 with a one-line fix to its scanner, whose zero-byte state allocation leaks between parses in wasm.
