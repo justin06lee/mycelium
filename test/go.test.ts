@@ -168,5 +168,6 @@ describe("wails", () => {
     expect(js).toContain("Please enter your name below");
     expect(existsSync(join(modules, ".cache/myc-play/app.tsx"))).toBe(true);
     expect(existsSync(join(dir, ".mycelium/play"))).toBe(false);
-  });
+    // The first bundle of a fresh frontend is cold: React and its JSX runtime are read for the first time.
+  }, 60_000);
 });

@@ -7,6 +7,7 @@ import { Library } from "./engine.ts";
 import { openWorkspace } from "./open.ts";
 import { Store } from "./store.ts";
 import { Styles } from "./styles.ts";
+import { changedSince } from "./workspaces.ts";
 import type { Candidate, Config, Entry } from "./types.ts";
 
 /** Where the generated entry modules go: inside the project, so its node_modules and tsconfig paths resolve. */
@@ -334,7 +335,15 @@ export interface Playground {
 export function play(root: string, opts: { port?: number; hostname?: string } = {}): Playground {
   const store = new Store(root);
   let library: Library | undefined;
-  const lib = () => (library ??= new Library(openWorkspace(root), store));
+  // When the code was last read: an event for a file written before then is already in what was served.
+  let read = Date.now();
+  const lib = () => {
+    if (!library) {
+      read = Date.now();
+      library = new Library(openWorkspace(root), store);
+    }
+    return library;
+  };
   const builds = new Map<string, Build>();
   const styles = new Styles(root);
   const paths = referencedAliases(root);
@@ -347,7 +356,7 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
 
   let timer: ReturnType<typeof setTimeout> | undefined;
   const watcher = watch(root, { recursive: true }, (_event, file) => {
-    if (file && IGNORED.test(file)) return;
+    if ((file && IGNORED.test(file)) || !changedSince(root, file, read)) return;
     library = undefined;
     clearTimeout(timer);
     timer = setTimeout(() => {
