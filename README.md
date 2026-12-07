@@ -165,7 +165,7 @@ myc play
 { "render": { "wrapper": "src/Providers.tsx#Providers", "css": ["src/app/globals.css"], "setup": [".mycelium/setup.ts"] } }
 ```
 
-React and the rest come from the project's own `node_modules` (a Wails app's `frontend/node_modules`), so install its dependencies first. Go terminal views and SwiftUI views don't render here: a browser can't run them. SwiftUI's live render is Xcode's canvas, and a view's `#Preview` blocks come with it in `myc show`.
+React and the rest come from the project's own `node_modules`, from the package that owns each component: in a monorepo or a Wails app, a component's page is built beside the nearest `node_modules/react` above it (in that folder's `node_modules/.cache/myc-play/`), so install its dependencies first. Go terminal views and SwiftUI views don't render here: a browser can't run them. SwiftUI's live render is Xcode's canvas, and a view's `#Preview` blocks come with it in `myc show`.
 
 ## How it works
 
