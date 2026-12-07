@@ -320,7 +320,19 @@ function overlaid(overlay: Overlay): BunPlugin {
   };
 }
 
-function stubs(overlay?: Overlay): BunPlugin {
+/** The stand-in for a framework module, as a file beside the entry, so the React it imports is the entry's. */
+const stubFile = (dir: string, name: string) => join(dir, "stubs", `${name.replace(/[^\w-]/g, "-")}.jsx`);
+
+function writeStubs(dir: string): void {
+  mkdirSync(join(dir, "stubs"), { recursive: true });
+  for (const [name, code] of Object.entries(STUBS)) {
+    const path = stubFile(dir, name);
+    const text = code || "export {};";
+    if (!existsSync(path) || readFileSync(path, "utf8") !== text) writeFileSync(path, text);
+  }
+}
+
+function stubs(dir: string, overlay?: Overlay): BunPlugin {
   return {
   name: "myc-stubs",
   setup(build) {
@@ -338,8 +350,7 @@ function stubs(overlay?: Overlay): BunPlugin {
       return { contents, loader: "js" };
     });
     const names = Object.keys(STUBS).map((n) => n.replace(/[/-]/g, "\\$&"));
-    build.onResolve({ filter: new RegExp(`^(${names.join("|")})$`) }, (args) => ({ path: args.path, namespace: "myc-stub" }));
-    build.onLoad({ filter: /.*/, namespace: "myc-stub" }, (args) => ({ contents: STUBS[args.path]!, loader: "jsx" }));
+    build.onResolve({ filter: new RegExp(`^(${names.join("|")})$`) }, (args) => ({ path: stubFile(dir, args.path) }));
   },
   };
 }
@@ -424,8 +435,19 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
   const shim = SHIM(bridges(root));
   // Entries import React from where the components get it: a Wails frontend has its own node_modules.
   const frontend = wailsFrontend(root);
-  const dir = frontend ? join(root, frontend, "node_modules", ".cache", "myc-play") : join(root, PLAY_DIR);
-  const up = relative(dir, root).split(sep).join("/");
+  /**
+   * Where a component's entry module goes: beside the React it uses. In a monorepo (or a Wails app) React lives in
+   * the package that owns the component, not at the root, and the entry's own imports (react, react-dom/client, the
+   * JSX runtime) resolve from where the entry is. The nearest folder above the component with node_modules/react
+   * gets it, in its node_modules/.cache; the root keeps .mycelium/play.
+   */
+  const entryDir = (file: string): string => {
+    for (let d = dirname(resolve(root, file)); d === root || d.startsWith(root + sep); d = dirname(d)) {
+      if (existsSync(join(d, "node_modules", "react"))) return d === root ? join(root, PLAY_DIR) : join(d, "node_modules", ".cache", "myc-play");
+      if (d === root) break;
+    }
+    return frontend ? join(root, frontend, "node_modules", ".cache", "myc-play") : join(root, PLAY_DIR);
+  };
   const listeners = new Set<ReadableStreamDefaultController>();
   const snapshots = new Snapshots(root);
   // Notes and pictures typed on the sheet aren't code: writing them mustn't reload every frame.
@@ -464,8 +486,11 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
     const c = lib()
       .allCandidates()
       .find((c) => c.file === r.root.file && c.symbol === r.root.symbol)!;
+    const dir = entryDir(r.root.file);
+    const up = relative(dir, root).split(sep).join("/");
     mkdirSync(dir, { recursive: true });
     if (!existsSync(join(dir, ".gitignore"))) writeFileSync(join(dir, ".gitignore"), "*\n");
+    writeStubs(dir);
     const path = join(dir, `${slug}.tsx`);
     const callbacks = (lib().ws.props?.(r.root) ?? []).filter((p) => p.callable).map((p) => p.name);
     const source = entrySource(root, { ...r.entry, root: r.root }, { ...c, callbacks }, renderConfig(root), up);
@@ -479,7 +504,7 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
         publicPath: `/out/${at ? `${slug}@${at}` : slug}/`,
         define: { "process.env.NODE_ENV": '"development"' },
         jsx: { runtime: "automatic" },
-        plugins: [...(overlay ? [overlaid(overlay)] : []), stubs(overlay), aliases(paths), stylesheets(styles, overlay)],
+        plugins: [...(overlay ? [overlaid(overlay)] : []), stubs(dir, overlay), aliases(paths), stylesheets(styles, overlay)],
         throw: false,
       });
       if (!out.success) return out.logs.map((l) => String(l)).join("\n");

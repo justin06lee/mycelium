@@ -219,3 +219,27 @@ test("examples are set, replaced and removed through edit", () => {
   expect(run(["-C", dir, "edit", "card", "--example", "c={not json"], { out: () => {}, err: () => {} })).toBe(2);
   expect(existsSync(join(dir, ".mycelium/play"))).toBe(false);
 });
+
+test("in a monorepo, a component renders with the React of the package that owns it", async () => {
+  // React only in apps/web, none at the root: the entry, and the next/link stand-in, must resolve it from there.
+  const mono = mkdtempSync(join(tmpdir(), "myc-mono-"));
+  try {
+    writeFileSync(join(mono, "package.json"), JSON.stringify({ name: "mono", private: true, workspaces: ["apps/*"] }));
+    mkdirSync(join(mono, "apps/web/src"), { recursive: true });
+    mkdirSync(join(mono, "apps/web/node_modules"));
+    for (const pkg of ["react", "react-dom", "scheduler"]) symlinkSync(join(import.meta.dir, "../node_modules", pkg), join(mono, "apps/web/node_modules", pkg));
+    writeFileSync(join(mono, "apps/web/src/Badge.tsx"), 'import Link from "next/link";\n\nexport function Badge() {\n  return <Link href="/x">monorepo badge</Link>;\n}\n');
+    expect(run(["-C", mono, "add", "badge", "apps/web/src/Badge.tsx"], { out: () => {}, err: (t) => console.error(t) })).toBe(0);
+    p = play(mono, { port: 0 });
+    const page = (await get("/c/badge")).text;
+    expect(page.match(/myc-error">([^<]*)/)?.[1]).toBeUndefined();
+    const js = (await get(page.match(/src="(\/out\/[^"]+\.js)"/)![1]!)).text;
+    expect(js).toContain("monorepo badge");
+    expect(existsSync(join(mono, "apps/web/node_modules/.cache/myc-play/badge.tsx"))).toBe(true);
+    expect(existsSync(join(mono, ".mycelium/play"))).toBe(false);
+  } finally {
+    p?.stop();
+    p = undefined;
+    rmSync(mono, { recursive: true, force: true });
+  }
+}, 60_000);
