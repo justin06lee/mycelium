@@ -106,14 +106,22 @@ export interface Example {
   props: Record<string, unknown>;
 }
 
+/** How components render in `myc play`. Paths are from the project root. */
+export interface Render {
+  /** A provider component every render is wrapped in, as `file#Symbol`. */
+  wrapper?: string;
+  /** Stylesheets loaded on every render, such as the app's global CSS. Defaults to what the app's entry imports. */
+  css?: string[];
+  /** Modules run before anything else, e.g. to fake a desktop app's window.api. Defaults to .mycelium/setup.ts(x). */
+  setup?: string[];
+}
+
 /** .mycelium/config.json: project-wide settings. */
 export interface Config {
-  render?: {
-    /** A provider component every render is wrapped in, as `file#Symbol`. */
-    wrapper?: string;
-    /** Stylesheets loaded on every render, such as the app's global CSS. Defaults to what the app's entry imports. */
-    css?: string[];
-    /** Modules run before anything else, e.g. to fake a desktop app's window.api. Defaults to .mycelium/setup.ts(x). */
-    setup?: string[];
-  };
+  render?: Render;
+  /**
+   * Render settings for the components under a folder, such as one app of a monorepo: `{ "apps/web": { "render":
+   * {…} } }`. The longest folder that holds a component's root file wins, its fields over the top-level ones.
+   */
+  packages?: Record<string, { render?: Render }>;
 }

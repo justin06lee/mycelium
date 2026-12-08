@@ -13,7 +13,7 @@ import { Styles } from "./styles.ts";
 import TOKENS from "./play-tokens.css" with { type: "text" };
 import SHEET from "./sheet.html" with { type: "text" };
 import { changedSince } from "./workspaces.ts";
-import type { Candidate, Config, Entry } from "./types.ts";
+import type { Candidate, Config, Entry, Render } from "./types.ts";
 
 /** Where the generated entry modules go: inside the project, so its node_modules and tsconfig paths resolve. */
 export const PLAY_DIR = ".mycelium/play";
@@ -38,31 +38,156 @@ export function readConfig(root: string): Config {
 
 /** Where an app loads its global CSS: Next.js layouts and _app, and Vite, Electron and Wails entries. */
 const APP_ENTRIES = ["app/layout", "src/app/layout", "pages/_app", "src/pages/_app", "src/main", "src/index", "src/renderer/src/main", "frontend/src/main"];
+const LAYOUTS = ["app/layout", "src/app/layout"];
+/** Where a stylesheet pipeline is configured; the Styles worker reads the same names. */
+const POSTCSS = ["postcss.config.mjs", "postcss.config.js", "postcss.config.cjs", "postcss.config.ts", ".postcssrc.json", ".postcssrc"];
+const CODE_EXTS = [".tsx", ".jsx", ".ts", ".js"];
+const posix = (path: string) => path.split(sep).join("/");
 
-/** The stylesheets the app's entry imports for their side effects, such as app/globals.css. */
-export function globalCss(root: string): string[] {
+/**
+ * The package a file belongs to: the nearest folder above it with a package.json, up to the root. In a monorepo
+ * each app has its own entry, stylesheets and theme.
+ */
+export function packageOf(root: string, file: string): string {
+  for (let d = dirname(resolve(root, file)); d.startsWith(root + sep); d = dirname(d)) {
+    if (existsSync(join(d, "package.json"))) return d;
+  }
+  return root;
+}
+
+/** The app's entry modules in `pkg`: what its index.html loads (Vite, Wails), then the usual entry files. */
+function appEntries(pkg: string): string[] {
+  const html = join(pkg, "index.html");
+  const fromHtml = existsSync(html)
+    ? [...readFileSync(html, "utf8").matchAll(/<script\b[^>]*\bsrc=["']\/?([^"':]+\.[jt]sx?)["']/g)].map((m) => join(pkg, m[1]!))
+    : [];
+  const usual = APP_ENTRIES.map((base) => CODE_EXTS.map((ext) => join(pkg, base + ext)).find(existsSync));
+  return [...new Set([...fromHtml, ...usual].filter((f): f is string => !!f && existsSync(f)))];
+}
+
+/** A package's stylesheet as a file in the nearest node_modules that has it, such as @fontsource/inter/400.css. */
+function packageFile(root: string, from: string, spec: string): string | undefined {
+  for (let d = from; d === root || d.startsWith(root + sep); d = dirname(d)) {
+    const path = join(d, "node_modules", spec);
+    if (existsSync(path)) return path;
+    if (d === root) break;
+  }
+  return undefined;
+}
+
+/**
+ * The stylesheets the app's entry imports for their side effects, such as app/globals.css or a font package's CSS,
+ * from the root: the app in `pkg` (a package in a monorepo), else the one at the root.
+ */
+export function globalCss(root: string, pkg = root): string[] {
   const found: string[] = [];
-  for (const base of APP_ENTRIES) {
-    const file = [".tsx", ".jsx", ".ts", ".js"].map((ext) => join(root, base + ext)).find(existsSync);
-    if (!file) continue;
+  for (const file of appEntries(pkg)) {
     for (const m of readFileSync(file, "utf8").matchAll(/^\s*import\s+["']([^"']+\.(?:css|scss|sass|less))["']/gm)) {
       const spec = m[1]!;
-      if (!spec.startsWith(".")) continue;
-      const path = resolve(dirname(file), spec);
-      if (existsSync(path)) found.push(relative(root, path).split(sep).join("/"));
+      const path = spec.startsWith(".") ? resolve(dirname(file), spec) : packageFile(root, dirname(file), spec);
+      if (path && existsSync(path)) found.push(posix(relative(root, path)));
     }
   }
+  if (found.length === 0 && pkg !== root) return globalCss(root);
   return [...new Set(found)];
 }
 
-/** The render settings with defaults filled in: global CSS from the app's entry, setup from .mycelium/setup.ts(x). */
-export function renderConfig(root: string): Config {
+/** How the app's own page starts: the attributes on its <html> and <body>, and the scripts in its <head>. */
+export interface Frame {
+  html: Record<string, string>;
+  body: Record<string, string>;
+  /** Inline scripts from index.html's <head>, such as the one that sets the theme before the first paint. */
+  scripts: string[];
+}
+
+const KEPT_ATTR = /^(class|className|style|data-[\w-]+)$/;
+
+/** The attributes an index.html tag sets: its class, style and data-*. */
+function htmlAttrs(tag: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const m of (tag ?? "").matchAll(/([\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) if (KEPT_ATTR.test(m[1]!)) out[m[1]!] = m[2] ?? m[3]!;
+  return out;
+}
+
+/** The literal attributes a JSX tag sets (className="dark", data-theme={"dark"}); expressions are left out. */
+function jsxAttrs(code: string, tag: string): Record<string, string> {
+  const at = code.search(new RegExp(`<${tag}[\\s>]`));
+  if (at < 0) return {};
+  // The tag runs to the first > outside braces and quotes.
+  let depth = 0;
+  let quote = "";
+  let end = at + tag.length + 1;
+  for (; end < code.length; end++) {
+    const ch = code[end]!;
+    if (quote) {
+      if (ch === quote) quote = "";
+    } else if (ch === '"' || ch === "'" || ch === "`") quote = ch;
+    else if (ch === "{") depth++;
+    else if (ch === "}") depth--;
+    else if (ch === ">" && depth === 0) break;
+  }
+  const out: Record<string, string> = {};
+  const text = code.slice(at, end);
+  for (const m of text.matchAll(/\s([\w-]+)=(?:"([^"]*)"|'([^']*)'|\{\s*(?:"([^"]*)"|'([^']*)'|`([^`$]*)`)\s*\})/g)) {
+    const name = m[1] === "className" ? "class" : m[1]!;
+    if (name !== "style" && KEPT_ATTR.test(name)) out[name] = m[2] ?? m[3] ?? m[4] ?? m[5] ?? m[6]!;
+  }
+  return out;
+}
+
+/**
+ * The app's page as it starts, so a component draws on the app's background in the app's theme: read from the
+ * package's index.html (Vite, Wails, Electron) or its root layout (Next.js).
+ */
+export function frameOf(root: string, pkg = root): Frame {
+  const html = join(pkg, "index.html");
+  if (existsSync(html)) {
+    const text = readFileSync(html, "utf8").replace(/<!--[\s\S]*?-->/g, "");
+    const head = text.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i)?.[1] ?? "";
+    const scripts = [...head.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+      .filter(([, attrs]) => !/\bsrc=/.test(attrs!) && (!/\btype=/.test(attrs!) || /\btype=["']?(text\/javascript|application\/javascript)/.test(attrs!)))
+      .map(([, , code]) => code!.trim())
+      .filter(Boolean);
+    return { html: htmlAttrs(text.match(/<html\b([^>]*)>/i)?.[1]), body: htmlAttrs(text.match(/<body\b([^>]*)>/i)?.[1]), scripts };
+  }
+  const layout = LAYOUTS.flatMap((base) => CODE_EXTS.map((ext) => join(pkg, base + ext))).find(existsSync);
+  if (layout) {
+    const code = readFileSync(layout, "utf8");
+    return { html: jsxAttrs(code, "html"), body: jsxAttrs(code, "body"), scripts: [] };
+  }
+  return pkg === root ? { html: {}, body: {}, scripts: [] } : frameOf(root);
+}
+
+/**
+ * The render settings with defaults filled in: global CSS from the app's entry, setup from .mycelium/setup.ts(x).
+ * Given a component's file, the defaults come from the app in the package that owns it.
+ */
+export function renderConfig(root: string, file?: string): Config {
   const config = readConfig(root);
   const setup = [".mycelium/setup.ts", ".mycelium/setup.tsx", ".mycelium/setup.js"].filter((f) => existsSync(join(root, f)));
+  const pkg = file ? packageOf(root, file) : root;
+  const render = { ...config.render, ...(file ? scopedRender(config, file) : {}) };
   return {
     ...config,
-    render: { ...config.render, css: config.render?.css ?? globalCss(root), setup: config.render?.setup ?? setup.slice(0, 1) },
+    render: { ...render, css: render.css ?? globalCss(root, pkg), setup: render.setup ?? setup.slice(0, 1) },
   };
+}
+
+/** The render settings `config.packages` gives the longest folder holding `file`, if any. */
+function scopedRender(config: Config, file: string): Render {
+  const path = posix(file);
+  let best: { length: number; render: Render } | undefined;
+  for (const [key, value] of Object.entries(config.packages ?? {})) {
+    const folder = key.replace(/^\.\/|\/+$/g, "").replace(/^\.$/, "");
+    const holds = folder === "" || path.startsWith(folder + "/");
+    if (holds && (!best || folder.length > best.length)) best = { length: folder.length, render: value.render ?? {} };
+  }
+  return best?.render ?? {};
+}
+
+/** Every app's global CSS in the project, for the sheet's tokens: what's configured, else each component's app's. */
+export function allGlobalCss(root: string, files: string[]): string[] {
+  return [...new Set([undefined, ...files].flatMap((f) => renderConfig(root, f).render?.css ?? []))];
 }
 
 /** Where `name` resolves from the first of `dirs` that has it. */
@@ -124,14 +249,17 @@ function aliases(list: Alias[]): BunPlugin {
   };
 }
 
-/** Runs the project's own stylesheets through its pipeline; CSS modules keep their scoped names. */
-function stylesheets(styles: Styles, overlay?: Overlay): BunPlugin {
+/**
+ * Runs the project's own stylesheets through their package's pipeline (in a monorepo each app has its own PostCSS
+ * or Tailwind setup); CSS modules keep their scoped names.
+ */
+function stylesheets(styles: (file: string) => Styles, overlay?: Overlay): BunPlugin {
   return {
     name: "myc-styles",
     setup(build) {
       build.onLoad({ filter: /\.css$/ }, async (args) => {
         if (/[\\/]node_modules[\\/]/.test(args.path)) return undefined;
-        const css = await styles.process(overlay?.text(args.path) ?? (await Bun.file(args.path).text()), args.path);
+        const css = await styles(args.path).process(overlay?.text(args.path) ?? (await Bun.file(args.path).text()), args.path);
         return css === undefined ? undefined : { contents: css, loader: "css" };
       });
     },
@@ -255,14 +383,28 @@ export function notFound() {}`,
   "next/router": `const router = { pathname: "/", route: "/", asPath: "/", query: {}, isReady: true, push: async () => true, replace: async () => true, back() {}, reload() {}, prefetch: async () => {}, events: { on() {}, off() {}, emit() {} } };
 export const useRouter = () => router;
 export default router;`,
+  "next/headers": `const settled = (value) => Object.assign(Promise.resolve(value), value);
+const jar = { get() {}, getAll: () => [], has: () => false, set() {}, delete() {}, toString: () => "" };
+const list = new Headers();
+export const cookies = () => settled(jar);
+export const headers = () => Object.assign(Promise.resolve(list), { get: (k) => list.get(k), has: (k) => list.has(k), entries: () => list.entries(), forEach: (f) => list.forEach(f) });
+export const draftMode = () => settled({ isEnabled: false, enable() {}, disable() {} });`,
+  "next/cache": `export function revalidatePath() {}
+export function revalidateTag() {}
+export function updateTag() {}
+export function refresh() {}
+export function unstable_noStore() {}
+export function cacheLife() {}
+export function cacheTag() {}
+export const unstable_cache = (fn) => fn;`,
   "server-only": "",
   "client-only": "",
 };
 
-/** The names a module exports, read from its text: enough for the plain exports server action files use. */
+/** The names a module exports, read from its text: enough for the plain exports server code uses. */
 function exportNames(code: string): string[] {
   const names = new Set<string>();
-  for (const m of code.matchAll(/export\s+(?:async\s+)?function\s*\*?\s*([\w$]+)|export\s+(?:const|let|var)\s+([\w$]+)/g)) names.add((m[1] ?? m[2])!);
+  for (const m of code.matchAll(/export\s+(?:declare\s+)?(?:async\s+)?(?:function\s*\*?|class|(?:const\s+)?enum)\s*([\w$]+)|export\s+(?:const|let|var)\s+([\w$]+)/g)) names.add((m[1] ?? m[2])!);
   for (const m of code.matchAll(/export\s*\{([^}]*)\}/g)) {
     for (const part of m[1]!.split(",")) {
       const name = part.trim().split(/\s+as\s+/).pop()?.trim();
@@ -274,6 +416,98 @@ function exportNames(code: string): string[] {
 }
 
 const USE_SERVER = /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*["']use server["']/;
+
+/** Node built-ins only a server has a use for: project code that imports one runs on a server. */
+export const SERVER_BUILTIN =
+  /^(?:node:)?(?:fs|fs\/promises|child_process|net|tls|dns|dns\/promises|crypto|http|https|http2|os|worker_threads|cluster|dgram|readline|module|async_hooks|perf_hooks|v8|inspector|repl|sqlite)$|^bun(?::[\w-]+)?$/;
+/** Packages that only work on a server (database drivers, server SDKs), and the modules that mark code as server-only. */
+const SERVER_PACKAGE =
+  /^(?:server-only|next\/headers|@libsql\/client|drizzle-orm\/(?:libsql|node-postgres|postgres-js|better-sqlite3|bun-sqlite|mysql2|neon-http|neon-serverless|vercel-postgres|planetscale-serverless|d1|pglite)|pg|postgres|mysql2|better-sqlite3|@prisma\/client|mongodb|mongoose|ioredis|redis|stripe|bcrypt|argon2|nodemailer|firebase-admin|@aws-sdk\/[\w-]+|@vercel\/(?:kv|postgres|blob)|@neondatabase\/serverless|@planetscale\/database)(?:\/.*)?$/;
+
+/** What a module imports statically: `import … from`, bare imports, `export … from` and `require`; type-only ones left out. */
+export function importsOf(code: string): string[] {
+  const text = code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/(^|[^:"'`\\])\/\/[^\n]*/g, "$1");
+  const out = new Set<string>();
+  for (const m of text.matchAll(/(?:^|[;\n])\s*(?:import|export)\s+(?!type\b)(?:[^"'`;]*?\bfrom\s*)?["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']\s*\)/g)) {
+    out.add((m[1] ?? m[2])!);
+  }
+  return [...out];
+}
+
+/**
+ * Whether a module only runs on a server: it imports a database driver or server SDK, next/headers, or server-only.
+ * One that only takes a Node built-in (randomUUID, say) keeps its code; the built-in gets stand-ins by name.
+ */
+export function isServerCode(code: string): boolean {
+  return importsOf(code).some((spec) => SERVER_PACKAGE.test(spec));
+}
+
+/** The names a module takes from `spec`: named imports, and the members a namespace import reads. */
+function importedNames(code: string, spec: string): string[] {
+  const q = spec.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&");
+  const names = new Set<string>();
+  for (const m of code.matchAll(new RegExp(`(?:import|export)\\s+(?!type\\b)([^;"'\`]*?)\\s*from\\s*["']${q}["']`, "g"))) {
+    const clause = m[1]!;
+    for (const part of clause.match(/\{([^}]*)\}/)?.[1]?.split(",") ?? []) {
+      const p = part.trim();
+      if (p && !p.startsWith("type ")) names.add(p.split(/\s+as\s+/)[0]!.trim());
+    }
+    const ns = clause.match(/\*\s*as\s+([\w$]+)/)?.[1];
+    if (ns) for (const u of code.matchAll(new RegExp(`\\b${ns.replace(/\$/g, "\\$")}\\.([\\w$]+)`, "g"))) names.add(u[1]!);
+  }
+  return [...names].filter((n) => n !== "default" && /^[A-Za-z_$][\w$]*$/.test(n)).sort();
+}
+
+/**
+ * A stand-in for whatever server code hands back: callable, awaitable to itself, any member another stand-in, empty
+ * when listed or iterated, "" as text and 0 as a number. A page that loads data draws its frame and empty lists.
+ */
+const FAKE = `const __mycSeen = new Set();
+const __mycList = { map: () => [], filter: () => [], flatMap: () => [], slice: () => [], concat: () => [], sort: () => [], toSorted: () => [], reverse: () => [], forEach: () => {}, some: () => false, every: () => false, includes: () => false, has: () => false, join: () => "", toString: () => "", toLocaleString: () => "", reduce: (_f, init) => init, find: () => __mycFake("found"), findLast: () => __mycFake("found"), at: () => __mycFake("item"), indexOf: () => -1, findIndex: () => -1, keys: () => [].values(), values: () => [].values(), entries: () => [].values() };
+const __mycFake = (path) => new Proxy(function () {}, {
+  get: (_, k) =>
+    k === Symbol.toPrimitive ? (hint) => (hint === "number" ? 0 : "")
+    : k === Symbol.iterator ? function* () {}
+    : typeof k === "symbol" || k === "then" || k === "prototype" ? undefined
+    : k === "length" || k === "size" ? 0
+    : Object.hasOwn(__mycList, k) ? __mycList[k]
+    : __mycFake(path + "." + k),
+  apply: () => {
+    if (!__mycSeen.has(path)) {
+      __mycSeen.add(path);
+      console.info("[myc] " + path + "() runs on a server; here it answers with a stand-in");
+    }
+    return __mycFake(path + "()");
+  },
+  construct: () => __mycFake("new " + path),
+});`;
+
+/** What node:crypto's random functions are in a browser: the same, from Web Crypto. */
+const CRYPTO: Record<string, string> = {
+  randomUUID: "() => globalThis.crypto.randomUUID()",
+  randomInt: "(a, b) => (b === undefined ? Math.floor(Math.random() * a) : a + Math.floor(Math.random() * (b - a)))",
+  randomBytes: `(n) => { const b = globalThis.crypto.getRandomValues(new Uint8Array(n)); b.toString = () => [...b].map((x) => x.toString(16).padStart(2, "0")).join(""); return b; }`,
+  getRandomValues: "(a) => globalThis.crypto.getRandomValues(a)",
+};
+
+/** A module of stand-ins: its default and each name. */
+function fakeModule(label: string, names: string[], passThrough: string[] = []): string {
+  const real = /^(node:)?crypto$/.test(label) ? CRYPTO : {};
+  return [
+    FAKE,
+    `export default __mycFake(${JSON.stringify(label)});`,
+    ...names
+      .filter((n) => n !== "default" && !n.startsWith("__myc"))
+      .map((n) => `export const ${n} = ${real[n] ?? `__mycFake(${JSON.stringify(`${label}.${n}`)})`};`),
+    ...passThrough,
+  ].join("\n");
+}
+
+/** next/font's loaders, each giving a font with no class or variable, so text keeps the page's font. */
+function fontModule(names: string[]): string {
+  const font = "() => ({ className: \"\", variable: \"\", style: {} })";
+  return [`export default ${font};`, ...names.map((n) => `export const ${n} = ${font};`)].join("\n");
+}
 
 /**
  * An approved version of the code laid over the project: its files as the snapshot holds them, by absolute path.
@@ -332,26 +566,60 @@ function writeStubs(dir: string): void {
   }
 }
 
-function stubs(dir: string, overlay?: Overlay): BunPlugin {
+/**
+ * Stands in for what only runs inside a framework or on a server: next/* modules, server actions, server code (a
+ * module that imports a database driver, server SDK or server-only is replaced by stand-ins for its exports) and the
+ * Node built-ins project code takes, by name. `keep` are the files that stay as they are even when they're server
+ * code: the component itself and the playground's own (.mycelium). `where` names a file from the project root.
+ */
+function stubs(dir: string, keep: (abs: string) => boolean, where: (abs: string) => string, overlay?: Overlay): BunPlugin {
   return {
-  name: "myc-stubs",
-  setup(build) {
-    // Server actions run on the server: the browser gets functions that only say so, and none of their imports.
-    build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
-      if (/[\\/]node_modules[\\/]/.test(args.path)) return undefined;
-      const old = overlay?.text(args.path);
-      const code = old ?? (await Bun.file(args.path).text());
-      if (!USE_SERVER.test(code)) return old === undefined ? undefined : { contents: old, loader: loaderOf(args.path) as "tsx" };
-      const action = (name: string) =>
-        `async () => { console.warn(${JSON.stringify(`${name} is a server action; it doesn't run in the playground`)}); }`;
-      const contents = exportNames(code)
-        .map((n) => (n === "default" ? `export default ${action(n)};` : `export const ${n} = ${action(n)};`))
-        .join("\n");
-      return { contents, loader: "js" };
-    });
-    const names = Object.keys(STUBS).map((n) => n.replace(/[/-]/g, "\\$&"));
-    build.onResolve({ filter: new RegExp(`^(${names.join("|")})$`) }, (args) => ({ path: stubFile(dir, args.path) }));
-  },
+    name: "myc-stubs",
+    setup(build) {
+      const read = (abs: string | undefined) => {
+        if (!abs) return "";
+        try {
+          return overlay?.text(abs) ?? readFileSync(abs, "utf8");
+        } catch {
+          return "";
+        }
+      };
+      build.onLoad({ filter: /\.[cm]?[jt]sx?$/ }, async (args) => {
+        if (/[\\/]node_modules[\\/]/.test(args.path)) return undefined;
+        const old = overlay?.text(args.path);
+        const code = old ?? (await Bun.file(args.path).text());
+        // Server actions run on the server: the browser gets functions that only say so, and none of their imports.
+        if (USE_SERVER.test(code)) {
+          const action = (name: string) =>
+            `async () => { console.warn(${JSON.stringify(`${name} is a server action; it doesn't run in the playground`)}); }`;
+          const contents = exportNames(code)
+            .map((n) => (n === "default" ? `export default ${action(n)};` : `export const ${n} = ${action(n)};`))
+            .join("\n");
+          return { contents, loader: "js" };
+        }
+        if (!keep(args.path) && isServerCode(code)) {
+          const label = where(args.path).replace(/\.[cm]?[jt]sx?$/, "");
+          const reexports = [...code.matchAll(/^\s*export\s*\*\s*from\s*["'][^"']+["'];?/gm)].map((m) => m[0].trim());
+          return { contents: fakeModule(label, exportNames(code), reexports), loader: "js" };
+        }
+        return old === undefined ? undefined : { contents: old, loader: loaderOf(args.path) as "tsx" };
+      });
+      const names = Object.keys(STUBS).map((n) => n.replace(/[/-]/g, "\\$&"));
+      build.onResolve({ filter: new RegExp(`^(${names.join("|")})$`) }, (args) => ({ path: stubFile(dir, args.path) }));
+      // What project code takes from a Node built-in, and any next/font loader: stand-ins by name.
+      build.onResolve({ filter: SERVER_BUILTIN }, (args) => {
+        if (!args.importer || /[\\/]node_modules[\\/]/.test(args.importer)) return undefined;
+        return { path: `${args.path}?${importedNames(read(args.importer), args.path).join(",")}`, namespace: "myc-fake" };
+      });
+      build.onResolve({ filter: /^next\/font\/(google|local)$/ }, (args) => {
+        return { path: `next/font?${importedNames(read(args.importer), args.path).join(",")}`, namespace: "myc-fake" };
+      });
+      build.onLoad({ filter: /.*/, namespace: "myc-fake" }, (args) => {
+        const [spec, list] = args.path.split("?") as [string, string | undefined];
+        const names = list ? list.split(",") : [];
+        return { contents: spec === "next/font" ? fontModule(names) : fakeModule(spec, names), loader: "js" };
+      });
+    },
   };
 }
 
@@ -388,6 +656,7 @@ const SHIM = (names: string[]) => `(() => {
 // The page around one rendered component. Its values are literal on purpose: custom properties set here would leak
 // into the component's own stylesheet, which may use the same names. gusteau-ignore-start
 const PAGE_CSS = `body{margin:0;padding:24px;font-family:system-ui,sans-serif}
+html body{overflow:auto}
 .myc-example+.myc-example{margin-top:24px}
 .myc-label{font:12px ui-monospace,monospace;color:#888;margin-bottom:8px}
 .myc-error{font:12px/1.5 ui-monospace,monospace;color:#c0392b;white-space:pre-wrap;margin:0}`;
@@ -399,10 +668,40 @@ const PAGE_CSS = `body{margin:0;padding:24px;font-family:system-ui,sans-serif}
  */
 const RESIZE = (slug: string, at?: string) => `const drawn = () => [...document.querySelectorAll("#root .myc-example")].some((s) =>
   [...s.childNodes].some((n) => n.nodeType === 3 ? n.textContent.trim() !== "" : !n.classList?.contains("myc-label") && (n.getBoundingClientRect().width > 0 || n.getBoundingClientRect().height > 0)));
-const report = () => parent.postMessage({ myc: { slug: ${JSON.stringify(slug)}, at: ${JSON.stringify(at ?? "")}, height: Math.ceil(document.body.getBoundingClientRect().height), empty: !drawn() && !document.querySelector(".myc-error") } }, "*");
+// The examples' own height, not the body's: an app's stylesheet may pin html and body to the window's height. One
+// drawn fixed to the window (a dialog over the app) has no height of its own, so it gets room enough to show.
+const OVERLAY = 600;
+const overlaid = () => [...document.querySelectorAll("#root .myc-example *")].some((el) => getComputedStyle(el).position === "fixed" && el.getBoundingClientRect().height > 0);
+const height = () => {
+  const shown = [...document.querySelectorAll("#root .myc-example")];
+  if (shown.length === 0) return document.body.scrollHeight;
+  const last = shown[shown.length - 1];
+  const pad = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
+  const own = last.getBoundingClientRect().top + window.scrollY + Math.max(last.scrollHeight, last.getBoundingClientRect().height) + pad;
+  return overlaid() ? Math.max(own, OVERLAY) : own;
+};
+let queued = false;
+const report = () => {
+  if (queued) return;
+  queued = true;
+  // A timer, not an animation frame: a browser holds those back in frames scrolled out of view.
+  setTimeout(() => {
+    queued = false;
+    parent.postMessage({ myc: { slug: ${JSON.stringify(slug)}, at: ${JSON.stringify(at ?? "")}, height: Math.ceil(height()), empty: !drawn() && !document.querySelector(".myc-error") } }, "*");
+  }, 50);
+};
 new ResizeObserver(report).observe(document.body);
 new MutationObserver(report).observe(document.body, { childList: true, subtree: true });
-new EventSource("/events").onmessage = () => location.reload();`;
+// One connection to /events for every frame on the page: a browser keeps only six open to a host, so a sheet of many
+// frames each holding its own would leave the rest waiting forever. The frame holding the lock listens and tells the
+// others; when it reloads, another takes over.
+const changes = new BroadcastChannel("myc-events");
+changes.onmessage = () => location.reload();
+if (navigator.locks) {
+  navigator.locks.request("myc-events", () => new Promise(() => {
+    new EventSource("/events").onmessage = () => (changes.postMessage("change"), location.reload());
+  }));
+} else new EventSource("/events").onmessage = () => location.reload();`;
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => `&${{ "&": "amp", "<": "lt", ">": "gt", '"': "quot" }[c]};`);
 
@@ -430,7 +729,24 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
     return library;
   };
   const builds = new Map<string, Build>();
-  const styles = new Styles(root);
+  // Each app's stylesheets go through its own pipeline: the nearest PostCSS config above the stylesheet, else its package's.
+  const real = realpathSync(root);
+  const inRoot = (abs: string) => (abs.startsWith(real + sep) && !abs.startsWith(root + sep) ? join(root, abs.slice(real.length)) : abs);
+  const workers = new Map<string, Styles>();
+  const stylesFor = (file: string): Styles => {
+    const abs = inRoot(file);
+    let at = packageOf(root, abs);
+    for (let d = dirname(abs); d === root || d.startsWith(root + sep); d = dirname(d)) {
+      if (POSTCSS.some((f) => existsSync(join(d, f)))) {
+        at = d;
+        break;
+      }
+      if (d === root) break;
+    }
+    let w = workers.get(at);
+    if (!w) workers.set(at, (w = new Styles(at)));
+    return w;
+  };
   const paths = referencedAliases(root);
   const shim = SHIM(bridges(root));
   // Entries import React from where the components get it: a Wails frontend has its own node_modules.
@@ -469,11 +785,23 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
 
   /** Files a render loads besides what its root imports: global CSS, setup, the wrapper, the example file. */
   function renderInputs(slug: string): string[] {
-    const cfg = renderConfig(root).render ?? {};
+    const file = store.get(slug)?.root.file;
+    const cfg = renderConfig(root, file).render ?? {};
     const wrapper = cfg.wrapper?.split("#")[0];
     const examples = `.mycelium/examples/${slug}.tsx`;
-    return [...(cfg.css ?? []), ...(cfg.setup ?? []), ...(wrapper ? [wrapper] : []), ...(existsSync(join(root, examples)) ? [examples] : [])];
+    const own = (cfg.css ?? []).filter((f) => !/(^|\/)node_modules\//.test(f));
+    return [...own, ...(cfg.setup ?? []), ...(wrapper ? [wrapper] : []), ...(existsSync(join(root, examples)) ? [examples] : [])];
   }
+
+  /** The files a build leaves as they are, server imports or not: the component's own, and the playground's (.mycelium). */
+  const keeps = (file: string) => {
+    const own = resolve(root, file);
+    const mine = join(root, ".mycelium") + sep;
+    return (abs: string) => {
+      const path = inRoot(abs);
+      return path === own || path.startsWith(mine);
+    };
+  };
 
   /** Bundles one component, as it is or as an approved snapshot holds it; a string is the reason it can't render. */
   async function build(slug: string, at?: string): Promise<Build | string> {
@@ -493,7 +821,7 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
     writeStubs(dir);
     const path = join(dir, `${slug}.tsx`);
     const callbacks = (lib().ws.props?.(r.root) ?? []).filter((p) => p.callable).map((p) => p.name);
-    const source = entrySource(root, { ...r.entry, root: r.root }, { ...c, callbacks }, renderConfig(root), up);
+    const source = entrySource(root, { ...r.entry, root: r.root }, { ...c, callbacks }, renderConfig(root, r.root.file), up);
     if (!existsSync(path) || readFileSync(path, "utf8") !== source) writeFileSync(path, source);
     const overlay = snap && overlayOf(root, snapshots, snap);
     try {
@@ -504,7 +832,7 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
         publicPath: `/out/${at ? `${slug}@${at}` : slug}/`,
         define: { "process.env.NODE_ENV": '"development"' },
         jsx: { runtime: "automatic" },
-        plugins: [...(overlay ? [overlaid(overlay)] : []), stubs(dir, overlay), aliases(paths), stylesheets(styles, overlay)],
+        plugins: [...(overlay ? [overlaid(overlay)] : []), stubs(dir, keeps(r.root.file), (abs) => posix(relative(root, inRoot(abs))), overlay), aliases(paths), stylesheets(stylesFor, overlay)],
         throw: false,
       });
       if (!out.success) return out.logs.map((l) => String(l)).join("\n");
@@ -524,13 +852,19 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
       typeof b === "string"
         ? `<pre class="myc-error">${esc(b)}</pre>`
         : `<div id="root"></div><script type="module" src="/out/${key}/${slug}.js"></script>`;
-    return html(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(slug)}</title>
-<style>${PAGE_CSS}</style><script>${shim}</script>${head}</head><body>${body}<script>${RESIZE(slug, at)}</script></body></html>`);
+    // The app's own page around it: the classes and data attributes on its <html> and <body> (a dark theme, say),
+    // and the scripts its index.html runs first, so the component draws on the app's background.
+    const file = store.get(slug)?.root.file;
+    const frame = file ? frameOf(root, packageOf(root, file)) : { html: {}, body: {}, scripts: [] };
+    const attrs = (a: Record<string, string>) => Object.entries(a).map(([k, v]) => ` ${k}="${esc(v)}"`).join("");
+    const scripts = frame.scripts.map((code) => `<script>${code}</script>`).join("");
+    return html(`<!doctype html><html${attrs(frame.html)}><head><meta charset="utf-8"><title>${esc(slug)}</title>
+<style>${PAGE_CSS}</style><script>${shim}</script>${scripts}${head}</head><body${attrs(frame.body)}>${body}<script>${RESIZE(slug, at)}</script></body></html>`);
   }
 
   /** The sheet as data, for the page and for a harness drawing its own. */
   function sheet() {
-    return sheetOf(root, lib(), snapshots, { name: projectName(root), css: renderConfig(root).render?.css ?? [] });
+    return sheetOf(root, lib(), snapshots, { name: projectName(root), css: allGlobalCss(root, store.all().map((e) => e.root.file)) });
   }
 
   /** What the user says on an item; an approval of a component keeps a snapshot of it as it is. */
@@ -638,7 +972,7 @@ export function play(root: string, opts: { port?: number; hostname?: string } = 
       watcher.close();
       clearTimeout(timer);
       for (const c of listeners) c.close();
-      styles.stop();
+      for (const w of workers.values()) w.stop();
       server.stop(true);
     },
   };

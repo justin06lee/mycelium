@@ -114,8 +114,9 @@ main.append(inboxSec);
 
 // ── a frame: a live render that pulses while it builds and fits its content once drawn ──
 const waits = new Map();
-function frame(url, slug, at, caption) {
-  const box = el("div", { className: "s-frame" }, el("iframe", { src: url, loading: "lazy" }), el("span", { className: "s-none", textContent: "Renders nothing" }));
+function frame(url, slug, at, caption, needs) {
+  const none = needs && needs.length ? "Renders nothing without " + needs.join(", ") : "Renders nothing";
+  const box = el("div", { className: "s-frame" }, el("iframe", { src: url, loading: "lazy" }), el("span", { className: "s-none", textContent: none }));
   box.dataset.key = slug + "@" + (at || "");
   return el("figure", {}, caption && el("figcaption", { textContent: caption }), box);
 }
@@ -196,12 +197,12 @@ function componentCard(item) {
       note.textContent = item.note;
       note.hidden = !item.note;
       const before = item.changed && item.changed.before;
-      const sig = JSON.stringify([item.render, before, item.why]);
+      const sig = JSON.stringify([item.render, before, item.why, item.needs]);
       if (sig !== drawn) {
         drawn = sig;
         if (!item.render) body.replaceChildren(el("pre", { className: "s-why", textContent: item.why || "" }));
-        else if (before) body.replaceChildren(el("div", { className: "s-stages" }, frame(before, item.slug, before.split("at=")[1], "Approved"), frame(item.render, item.slug, "", "Now")));
-        else body.replaceChildren(el("div", { className: "s-stages" }, frame(item.render, item.slug, "")));
+        else if (before) body.replaceChildren(el("div", { className: "s-stages" }, frame(before, item.slug, before.split("at=")[1], "Approved", item.needs), frame(item.render, item.slug, "", "Now", item.needs)));
+        else body.replaceChildren(el("div", { className: "s-stages" }, frame(item.render, item.slug, "", "", item.needs)));
       }
       root.classList.toggle("wide", !!before);
       keep.hidden = !item.changed;

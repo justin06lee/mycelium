@@ -23,6 +23,8 @@ export interface SheetItem {
   /** Why it doesn't render in a browser, when it doesn't. */
   why?: string;
   examples: string[];
+  /** The props it takes that nothing gives it: required ones, not functions, when it has no examples to pass them. */
+  needs?: string[];
   verdict: Verdict | null;
   thread: Note[];
   approved?: { snapshot: string; at: string };
@@ -60,6 +62,14 @@ export const LEVEL_TITLES: Record<Level, string> = {
   template: "Templates",
   page: "Pages",
 };
+
+/** What the playground hands a page itself. */
+const SCREEN_PROPS = new Set(["params", "searchParams"]);
+
+/** Whether a component has examples to render with: prop sets on its entry, or an example file. */
+function hasExamples(root: string, e: { slug: string; examples?: unknown[] }): boolean {
+  return (e.examples?.length ?? 0) > 0 || existsSync(join(root, ".mycelium", "examples", `${e.slug}.tsx`));
+}
 
 /** Why a resolved component can't be drawn in a browser, or undefined when it can. */
 export function unrenderable(lib: Library, r: Resolved): string | undefined {
@@ -141,6 +151,8 @@ export function sheetOf(root: string, lib: Library, snapshots: Snapshots, opts: 
       examples: (e.examples ?? []).map((x) => x.name),
       ...said(e.slug),
     };
+    const needs = render && !hasExamples(root, e) ? (lib.ws.props?.(r.root) ?? []).filter((p) => !p.optional && !p.callable && !(c?.kind !== "component" && SCREEN_PROPS.has(p.name))).map((p) => p.name) : [];
+    if (needs.length) item.needs = needs;
     const approved = review[e.slug]?.approved;
     const snap = approved && snapshots.get(approved.snapshot);
     if (approved && snap) {

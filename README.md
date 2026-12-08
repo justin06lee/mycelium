@@ -135,13 +135,13 @@ Or in any client's config:
 
 ## The design sheet
 
-`myc play` serves the project's design sheet: every registered component by level (tokens, atoms, molecules, organisms, templates, pages, and unsorted for those without a level), each drawn live from its code, with "Looks right", "Change it" and "Discuss" and a line to write a note on. Pictures can be pasted or dropped into a note. Below them, the components in the code that aren't on the sheet yet. Tokens are read from the custom properties the app's global stylesheets set.
+`myc play` serves the project's design sheet: every registered component by level (tokens, atoms, molecules, organisms, templates, pages, and unsorted for those without a level), each drawn live from its code, with "Looks right", "Change it" and "Discuss" and a line to write a note on. Pictures can be pasted or dropped into a note. Below them, the components in the code that aren't on the sheet yet. Tokens are read from the custom properties the global stylesheets set, every app's in a monorepo.
 
 Verdicts and notes go into the review file [gusteau](https://github.com/justin06lee/gusteau) keeps (`design/review.json`, or wherever `.gusteau/project.yaml` says), in its format, so `gusteau review` hands them to the agent and `gusteau review reply` answers on the sheet.
 
 Approving a component keeps a snapshot of it: every project file its render used, its stylesheets and tokens included, in `.mycelium/snapshots/` (on this machine only; the folder ignores itself). When any of them changes in what it says (comments and formatting don't count), the component shows both versions side by side, the approved one built from the snapshot and the new one from disk, both live. **Keep new** approves what it is now. **Keep old** puts the component's own files back as approved; files it shares with other code are left, since putting them back would undo other components, and the note it leaves in the thread says which. `myc restore` does the same from the shell.
 
-For a harness: `GET /api/sheet` (or `myc sheet --json`) is the sheet as data: `items` with `slug`, `name`, `note`, `level`, `render` (the path to frame), `verdict`, `thread`, `approved`, and `changed: { own, other, before }`, where `before` renders the approved version; `tokens`, grouped; and `inbox`. `POST /api/design/review { id, verdict?, text?, images? }` is what the user says (an approval keeps a snapshot), and `POST /api/design/keep { id, keep: "new" | "old" }` keeps a version.
+For a harness: `GET /api/sheet` (or `myc sheet --json`) is the sheet as data: `items` with `slug`, `name`, `note`, `level`, `render` (the path to frame), `needs` (required props nothing gives it, when it has no examples), `verdict`, `thread`, `approved`, and `changed: { own, other, before }`, where `before` renders the approved version; `tokens`, grouped; and `inbox`. `POST /api/design/review { id, verdict?, text?, images? }` is what the user says (an approval keeps a snapshot), and `POST /api/design/keep { id, keep: "new" | "old" }` keeps a version.
 
 ## Live rendering
 
@@ -154,16 +154,25 @@ myc play
 #   http://localhost:4777/c/card
 ```
 
-- `/` is the design sheet. A frame pulses while its component builds, then its render fades in at its own height; one that draws nothing says so. `/c/<slug>` renders one with all its examples (`?at=<snapshot>` as it was approved); `/c/<slug>?example=<name>` renders just one, for embedding; `/api/components` lists them as JSON. Rendered pages post `{ myc: { slug, at, height, empty } }` to their parent so an embedding iframe can fit its content (`empty` is true when no example drew anything).
+- `/` is the design sheet. A frame pulses while its component builds, then its render fades in at its own height; one that draws nothing says so, naming the required props nothing gives it (`needs` in `/api/sheet`) when it has no examples. `/c/<slug>` renders one with all its examples (`?at=<snapshot>` as it was approved); `/c/<slug>?example=<name>` renders just one, for embedding; `/api/components` lists them as JSON. Rendered pages post `{ myc: { slug, at, height, empty } }` to their parent so an embedding iframe can fit its content (`empty` is true when no example drew anything; one drawn fixed over the window, like a dialog, gets 600px). The frames on a page share one live-reload connection, however many there are.
 - **Examples** are named prop sets stored with the entry. For props JSON can't express (JSX children, callbacks inside objects), export components from `.mycelium/examples/<slug>.tsx`; each named export is one more example.
 - **Callbacks** an example leaves out are filled in from the component's prop types with functions that log their calls (`settings-panel · onPatch {…}`), so clicking around doesn't crash.
-- **Styles** go through the project's own pipeline: its PostCSS config (Tailwind v3/v4, autoprefixer), or Tailwind v4's compiler when it's wired through Vite. CSS modules work, and the global CSS the app's entry imports (`app/layout.tsx`, `pages/_app`, `src/main.tsx`, the Electron renderer's or Wails frontend's `main.tsx`) is loaded on every page.
-- **Framework stand-ins.** `next/link`, `next/image`, `next/navigation` and `next/router` are replaced with plain elements and inert hooks. `"use server"` modules become stubs, so server code never reaches the browser. Async server components are awaited in the browser, and screens get Next's `params`/`searchParams` promises. Desktop bridges (`window.api`, `window.electron`, Wails' `window.go`/`window.runtime`, Tauri's internals, and whatever an Electron preload exposes with `contextBridge`) log each call with its path, like `[myc] go.main.App.Greet Ana`, and resolve to `undefined`.
-- **Fake data.** For components that load data from a backend, `.mycelium/setup.ts` runs before anything else: set `window.myApi = { … }` there. A provider wrapper and extra CSS go in `.mycelium/config.json`:
+- **Styles** go through the project's own pipeline: the nearest PostCSS config above the stylesheet (Tailwind v3/v4, autoprefixer), or Tailwind v4's compiler when it's wired through Vite. CSS modules work. Each component gets the global CSS its own app's entry imports, found from the nearest `package.json` above it: what its `index.html` loads, `app/layout.tsx`, `pages/_app`, `src/main.tsx`, the Electron renderer's or Wails frontend's `main.tsx`, font packages' CSS included. In a monorepo, each app's components get that app's styles and none of the others'.
+- **The app's page.** A component draws on its app's own page: the classes and data attributes on `<html>` and `<body>` in its `index.html` or root layout (a dark theme, say), and the inline scripts in `index.html`'s `<head>` (the one that sets the theme before the first paint). So it sits on the app's background, not white.
+- **Framework stand-ins.** `next/link`, `next/image`, `next/navigation` and `next/router` are replaced with plain elements and inert hooks. `next/headers`, `next/cache` and `next/font` get inert versions too. `"use server"` modules become stubs, so server code never reaches the browser.
+- **Server code.** A module that imports a database driver or server SDK (`@libsql/client`, `pg`, `@prisma/client`, `stripe`…), `next/headers` or `server-only` is replaced by stand-ins for its exports. The component itself, and anything in `.mycelium/`, keeps its code. Other code keeps its own, and what it takes from a Node built-in with no browser version (`node:crypto`, `fs`, `child_process`…) is stood in for by name; `randomUUID`, `randomInt` and `randomBytes` run on the browser's Web Crypto. A stand-in can be called, awaited and read from at any depth. It reads as `""`, `0` or an empty list, and logs its first call (`[myc] src/lib/auth.currentViewer() runs on a server…`). So a server page draws its layout and static text, with empty data where the server would fill it in. Async server components are awaited in the browser, and screens get Next's `params`/`searchParams` promises. Desktop bridges (`window.api`, `window.electron`, Wails' `window.go`/`window.runtime`, Tauri's internals, and whatever an Electron preload exposes with `contextBridge`) log each call with its path, like `[myc] go.main.App.Greet Ana`, and resolve to `undefined`.
+- **Fake data.** For components that load data from a backend, `.mycelium/setup.ts` runs before anything else: set `window.myApi = { … }` there, or render the component with sample data from an example file. A provider wrapper, CSS and setup go in `.mycelium/config.json`. `packages` gives the components under a folder their own; the longest folder holding the component wins, field by field over the top-level `render`:
 
 ```json
-{ "render": { "wrapper": "src/Providers.tsx#Providers", "css": ["src/app/globals.css"], "setup": [".mycelium/setup.ts"] } }
+{
+  "render": { "wrapper": "src/Providers.tsx#Providers", "css": ["src/app/globals.css"], "setup": [".mycelium/setup.ts"] },
+  "packages": {
+    "apps/desktop/frontend": { "render": { "setup": [".mycelium/desktop-setup.ts"], "wrapper": ".mycelium/Desktop.tsx#Desktop" } }
+  }
+}
 ```
+
+Paths are from the project root. Leave `css` out to keep the one found from the app's entry.
 
 React and the rest come from the project's own `node_modules`, from the package that owns each component: in a monorepo or a Wails app, a component's page is built beside the nearest `node_modules/react` above it (in that folder's `node_modules/.cache/myc-play/`), so install its dependencies first. Go terminal views and SwiftUI views don't render here: a browser can't run them. SwiftUI's live render is Xcode's canvas, and a view's `#Preview` blocks come with it in `myc show`.
 
@@ -240,7 +249,7 @@ for (const chunk of dialog?.slice?.chunks ?? []) console.log(chunk.file, chunk.r
 - Go is read without a type checker. A method call on a value whose type it can't follow is linked to the one local type with that method name, if there's only one; calls through interfaces aren't followed.
 - Roots that aren't components (a hook, a helper) can be registered and shown, but they don't relink after a rename.
 - Global CSS selectors and anything wired up at runtime (dynamic imports by string, DI containers) aren't traced. Pin those files.
-- The playground renders what a component can do in a browser. Data a component loads from a server or the Electron main process is `undefined` unless `.mycelium/setup.ts` fakes it, and `next/font` fonts don't load.
+- The playground renders what a component can do in a browser. Data a component loads from a server comes back as an empty stand-in, and from the Electron main process or a Wails backend as `undefined`, unless `.mycelium/setup.ts` or an example fakes it. Page logic that needs real data to get past its first line can still fail, and says where in the frame. `next/font` fonts don't load.
 - Examples are JSON, so functions nested inside props objects need an example file.
 
 ## Development
