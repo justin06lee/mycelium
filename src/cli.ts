@@ -5,7 +5,7 @@ import pkg from "../package.json" with { type: "json" };
 import { Library, type Resolved } from "./engine.ts";
 import { openWorkspace } from "./open.ts";
 import { search, words } from "./search.ts";
-import { projectName, renderConfig } from "./play.ts";
+import { allGlobalCss, projectName } from "./play.ts";
 import { loadReview } from "./review.ts";
 import { sheetOf } from "./sheet.ts";
 import { Snapshots } from "./snapshots.ts";
@@ -519,7 +519,7 @@ const COMMANDS: Record<string, { flags: string[]; run: Run }> = {
   sheet: {
     flags: [],
     run(ctx) {
-      const sheet = sheetOf(ctx.root, ctx.lib, new Snapshots(ctx.root), { name: projectName(ctx.root), css: renderConfig(ctx.root).render?.css ?? [] });
+      const sheet = sheetOf(ctx.root, ctx.lib, new Snapshots(ctx.root), { name: projectName(ctx.root), css: allGlobalCss(ctx.root, ctx.lib.entries.map((e) => e.root.file)) });
       const said = (verdict: string | null, thread: unknown[]) =>
         [verdict ? VERDICT_WORDS[verdict] : "", thread.length ? `${thread.length} in its thread` : ""].filter(Boolean).join(", ");
       const lines: string[] = [];

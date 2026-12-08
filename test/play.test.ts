@@ -3,7 +3,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symli
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { run } from "../src/cli.ts";
-import { bridges, entrySource, globalCss, type Playground, play, referencedAliases } from "../src/play.ts";
+import { bridges, entrySource, frameOf, globalCss, importsOf, isServerCode, type Playground, play, referencedAliases, renderConfig } from "../src/play.ts";
 import type { Entry } from "../src/types.ts";
 
 let dir: string;
@@ -243,3 +243,157 @@ test("in a monorepo, a component renders with the React of the package that owns
     rmSync(mono, { recursive: true, force: true });
   }
 }, 60_000);
+
+/** A monorepo with two apps that share no styles, React only in each app's own node_modules. */
+function monorepo(): string {
+  const mono = mkdtempSync(join(tmpdir(), "myc-mono-"));
+  const put = (file: string, text: string) => {
+    mkdirSync(dirname(join(mono, file)), { recursive: true });
+    writeFileSync(join(mono, file), text);
+  };
+  put("package.json", JSON.stringify({ name: "mono", private: true }));
+  for (const app of ["apps/web", "apps/desk"]) {
+    put(`${app}/package.json`, JSON.stringify({ name: app.split("/")[1] }));
+    mkdirSync(join(mono, app, "node_modules"), { recursive: true });
+    for (const pkg of ["react", "react-dom", "scheduler"]) symlinkSync(join(import.meta.dir, "../node_modules", pkg), join(mono, app, "node_modules", pkg));
+  }
+  // The site: a Next layout with its theme on <html> and <body>, and its global CSS.
+  put("apps/web/src/app/globals.css", ".web-only { color: ember; }");
+  put(
+    "apps/web/src/app/layout.tsx",
+    `import "./globals.css";
+export default function RootLayout({ children }: { children: unknown }) {
+  return (<html lang="en" className="dark" data-mode={"night"} style={{ colorScheme: "dark" }}><body className="bg-ink text-ash">{children as never}</body></html>);
+}`,
+  );
+  put("apps/web/src/Badge.tsx", `export function Badge({ label }: { label: string }) {\n  return <b className="web-only">{label}</b>;\n}\n`);
+  // The desktop app: index.html sets the theme before the first paint and loads src/main.tsx, which imports its CSS.
+  put(
+    "apps/desk/index.html",
+    `<!doctype html><html lang="en"><head><script>document.documentElement.dataset.theme = "dark";</script><script type="application/ld+json">{}</script></head>
+<body class="desk"><div id="root"></div><script type="module" src="/src/main.tsx"></script></body></html>`,
+  );
+  put("apps/desk/src/styles.css", ".desk-only { color: slate; }");
+  put("apps/desk/src/main.tsx", `import "./styles.css";\n`);
+  put("apps/desk/src/Row.tsx", `export function Row() {\n  return <p className="desk-only">desk row</p>;\n}\n`);
+  return mono;
+}
+
+test("in a monorepo, each component gets its own app's stylesheet and page", () => {
+  const mono = monorepo();
+  try {
+    expect(globalCss(mono, join(mono, "apps/web"))).toEqual(["apps/web/src/app/globals.css"]);
+    expect(renderConfig(mono, "apps/desk/src/Row.tsx").render?.css).toEqual(["apps/desk/src/styles.css"]);
+    expect(renderConfig(mono, "apps/web/src/Badge.tsx").render?.css).toEqual(["apps/web/src/app/globals.css"]);
+    // Literal attributes only: the style object and lang are left out.
+    expect(frameOf(mono, join(mono, "apps/web"))).toEqual({ html: { class: "dark", "data-mode": "night" }, body: { class: "bg-ink text-ash" }, scripts: [] });
+    expect(frameOf(mono, join(mono, "apps/desk"))).toEqual({ html: {}, body: { class: "desk" }, scripts: ['document.documentElement.dataset.theme = "dark";'] });
+
+    // config.json's packages scope render settings by folder, the longest one holding the component winning.
+    mkdirSync(join(mono, ".mycelium"), { recursive: true });
+    writeFileSync(
+      join(mono, ".mycelium/config.json"),
+      JSON.stringify({
+        render: { setup: [".mycelium/setup.ts"] },
+        packages: { apps: { render: { css: ["apps/shared.css"] } }, "apps/desk/": { render: { css: ["apps/desk/src/theme.css"], wrapper: "apps/desk/src/Shell.tsx#Shell" } } },
+      }),
+    );
+    expect(renderConfig(mono, "apps/desk/src/Row.tsx").render).toEqual({
+      setup: [".mycelium/setup.ts"],
+      css: ["apps/desk/src/theme.css"],
+      wrapper: "apps/desk/src/Shell.tsx#Shell",
+    });
+    expect(renderConfig(mono, "apps/web/src/Badge.tsx").render?.css).toEqual(["apps/shared.css"]);
+  } finally {
+    rmSync(mono, { recursive: true, force: true });
+  }
+});
+
+test("a monorepo component's page loads its app's CSS and starts as its app's page does", async () => {
+  const mono = monorepo();
+  try {
+    const add = (...args: string[]) => run(["-C", mono, "add", ...args], { out: () => {}, err: (t) => console.error(t) });
+    expect(add("badge", "apps/web/src/Badge.tsx", "--example", 'a={"label":"hi"}')).toBe(0);
+    expect(add("row", "apps/desk/src/Row.tsx")).toBe(0);
+    p = play(mono, { port: 0 });
+    const cssOf = async (page: string) => (await Promise.all([...page.matchAll(/href="(\/out\/[^"]+\.css)"/g)].map(async (m) => (await get(m[1]!)).text))).join("\n");
+
+    const web = (await get("/c/badge")).text;
+    expect(web).toContain('<html class="dark" data-mode="night">');
+    expect(web).toContain('<body class="bg-ink text-ash">');
+    expect(await cssOf(web)).toContain("web-only");
+    expect(await cssOf(web)).not.toContain("desk-only");
+
+    const desk = (await get("/c/row")).text;
+    expect(desk).toContain('<script>document.documentElement.dataset.theme = "dark";</script>');
+    expect(desk).not.toContain("ld+json");
+    expect(desk).toContain('<body class="desk">');
+    expect(await cssOf(desk)).toContain("desk-only");
+    expect(await cssOf(desk)).not.toContain("web-only");
+
+    // The sheet names what a component needs when nothing gives it: Badge has an example, Row takes nothing.
+    const sheet = JSON.parse((await get("/api/sheet")).text);
+    expect(sheet.items.map((i: { slug: string; needs?: string[] }) => [i.slug, i.needs])).toEqual([
+      ["badge", undefined],
+      ["row", undefined],
+    ]);
+  } finally {
+    p?.stop();
+    p = undefined;
+    rmSync(mono, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("server code gets stand-ins: whole modules for server packages, Node built-ins by name", async () => {
+  expect(isServerCode(`import { createClient } from "@libsql/client";`)).toBe(true);
+  expect(isServerCode(`import "server-only";\nexport const x = 1;`)).toBe(true);
+  expect(isServerCode(`import { randomUUID } from "node:crypto";`)).toBe(false);
+  expect(isServerCode(`import type { Client } from "@libsql/client";`)).toBe(false);
+  expect(importsOf(`// import "pg";\nconst url = "https://x"; import a from "./a";\nconst b = require("b");`)).toEqual(["./a", "b"]);
+
+  write("src/db/index.ts", `import { createClient } from "@libsql/client";\nexport const db = createClient({ url: process.env.DATABASE_URL! });\n`);
+  write(
+    "src/lib/auth.ts",
+    `import "server-only";
+import { randomInt, scrypt, timingSafeEqual } from "node:crypto";
+import { cookies } from "next/headers";
+import { db } from "../db";
+export async function currentViewer() { await cookies(); return db.query(String(randomInt(9)), scrypt, timingSafeEqual); }
+export class Session {}`,
+  );
+  write("src/lib/ids.ts", `import { randomUUID } from "node:crypto";\nexport const newId = () => "id-" + randomUUID();\n`);
+  write(
+    "src/app/admin/page.tsx",
+    `import { readFileSync } from "node:fs";
+import { currentViewer } from "../../lib/auth";
+import { newId } from "../../lib/ids";
+export default async function Admin() {
+  const viewer = await currentViewer();
+  const rows = await viewer.rows;
+  return <main data-id={newId()}><h1>Admin page heading</h1>{rows.map((r: { id: string }) => <p key={r.id}>{r.id}</p>)}{String(readFileSync)}</main>;
+}`,
+  );
+  myc("add", "admin-page", "src/app/admin/page.tsx");
+  p = play(dir, { port: 0 });
+  const page = (await get("/c/admin-page")).text;
+  expect(page.match(/myc-error">([^<]*)/)?.[1]).toBeUndefined();
+  const js = (await get("/out/admin-page/admin-page.js")).text;
+  expect(js).toContain("Admin page heading");
+  // auth and the db are stood in for as whole modules; ids keeps its code, with Web Crypto's randomUUID.
+  // (each stood-in module defines the helper, so the bundle numbers them: __mycFake2…)
+  expect(js).toMatch(/__mycFake\d*\("src\/lib\/auth\.currentViewer"\)/);
+  expect(js).toMatch(/__mycFake\d*\("src\/lib\/auth\.Session"\)/);
+  expect(js).not.toContain("createClient");
+  expect(js).toContain('"id-" + randomUUID()');
+  expect(js).toContain("globalThis.crypto.randomUUID()");
+});
+
+test("the sheet names the props a component needs when nothing gives them", async () => {
+  myc("add", "card", "src/components/Card.tsx");
+  p = play(dir, { port: 0 });
+  const needs = async () => JSON.parse((await get("/api/sheet")).text).items[0].needs;
+  // title is required; children is optional.
+  expect(await needs()).toEqual(["title"]);
+  write(".mycelium/examples/card.tsx", `import { Card } from "@/components/Card";\nexport const Basic = () => <Card title="Hi" />;`);
+  expect(await needs()).toBeUndefined();
+});
